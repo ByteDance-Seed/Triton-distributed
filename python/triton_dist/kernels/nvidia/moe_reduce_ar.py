@@ -94,12 +94,13 @@ def moe_grouped_gemm_kernel(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_gather_a = tl.load(gather_index_ptr + offs_m)
     token_mask = offs_gather_a < M
+    offs_gather_a_i64 = offs_gather_a.to(tl.int64)
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = A_ptr + offs_gather_a[:, None] * stride_am + offs_k[None, :] * stride_ak
+    a_ptrs = A_ptr + offs_gather_a_i64[:, None] * stride_am + offs_k[None, :] * stride_ak
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_be = tl.load(expert_index_ptr + pid_m)
+    offs_be = tl.load(expert_index_ptr + pid_m).to(tl.int64)
     b_ptrs = B_ptr + offs_be * stride_be + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
     if A_ptr.dtype.element_ty == tl.int8:
@@ -117,11 +118,11 @@ def moe_grouped_gemm_kernel(
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C_ptr + offs_gather_a[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+    c_ptrs = C_ptr + offs_gather_a_i64[:, None] * stride_cm + offs_cn[None, :] * stride_cn
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
 
     if A_scale_ptr:
-        accumulator = accumulator * tl.load(A_scale_ptr + offs_gather_a[:, None], mask=token_mask[:, None])
+        accumulator = accumulator * tl.load(A_scale_ptr + offs_gather_a_i64[:, None], mask=token_mask[:, None])
     accumulator = accumulator.to(A_ptr.dtype.element_ty)
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
@@ -361,12 +362,13 @@ def moe_gather_ar_grouped_gemm_kernel(
     offs_m = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
     offs_gather_a = tl.load(gather_index_ptr + offs_m)
     token_mask = offs_gather_a < M
+    offs_gather_a_i64 = offs_gather_a.to(tl.int64)
 
     offs_k = tl.arange(0, BLOCK_SIZE_K)
-    a_ptrs = A_ptr + offs_gather_a[:, None] * stride_am + offs_k[None, :] * stride_ak
+    a_ptrs = A_ptr + offs_gather_a_i64[:, None] * stride_am + offs_k[None, :] * stride_ak
 
     offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)) % N
-    offs_be = tl.load(expert_index_ptr + pid_m)
+    offs_be = tl.load(expert_index_ptr + pid_m).to(tl.int64)
     b_ptrs = B_ptr + offs_be * stride_be + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
 
     if A_ptr.dtype.element_ty == tl.int8:
@@ -384,11 +386,11 @@ def moe_gather_ar_grouped_gemm_kernel(
         b_ptrs += BLOCK_SIZE_K * stride_bk
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = C_ptr + offs_gather_a[:, None] * stride_cm + offs_cn[None, :] * stride_cn
+    c_ptrs = C_ptr + offs_gather_a_i64[:, None] * stride_cm + offs_cn[None, :] * stride_cn
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
 
     if A_scale_ptr:
-        accumulator = accumulator * tl.load(A_scale_ptr + offs_gather_a[:, None], mask=token_mask[:, None])
+        accumulator = accumulator * tl.load(A_scale_ptr + offs_gather_a_i64[:, None], mask=token_mask[:, None])
     accumulator = accumulator.to(A_ptr.dtype.element_ty)
     tl.store(c_ptrs, accumulator, mask=c_mask)
 
