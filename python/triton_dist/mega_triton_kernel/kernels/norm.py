@@ -83,11 +83,9 @@ def rmsnorm_rope_update_kv_cache_task_compute(
 
     q_head_dim: tl.constexpr = Q_HEAD_DIM
     PADDED_Q_HEAD_DIM: tl.constexpr = next_power_of_2(Q_HEAD_DIM)
-    PADDED_V_NUM_HEADS: tl.constexpr = next_power_of_2(NUM_KV_HEADS)
     K_HEAD_DIM: tl.constexpr = Q_HEAD_DIM
 
     cols = tl.arange(0, PADDED_Q_HEAD_DIM)
-    offs_vh = tl.arange(0, PADDED_V_NUM_HEADS)
 
     stride_table_bs: tl.constexpr = MAX_NUM_BLOCKS_PER_SEQ
     stride_value_per_token: tl.constexpr = V_HEAD_DIM * NUM_KV_HEADS
@@ -103,18 +101,19 @@ def rmsnorm_rope_update_kv_cache_task_compute(
     seq_idx = cos_row_idx
     # kv len has been added with the current seq_len
     history_kv = tl.load(kv_lens_ptr + batch_idx) - seq_len
-    # set value_cache in tile which calculate key
+    # set value_cache in tile which calculate key (1-to-1 per KV head to avoid redundant concurrent WAW stores)
     if idx_1 >= NUM_Q_HEADS:
         global_seq_id = seq_idx + history_kv
         page_id = global_seq_id // PAGE_SIZE
-        value_offs = offs_vh[:, None] * V_HEAD_DIM + cols[None:]
-        value_mask = (offs_vh[:, None] < NUM_KV_HEADS) & (cols[None:] < V_HEAD_DIM)
+        v_head_idx = idx_1 - NUM_Q_HEADS
         block_entry_id = tl.load(block_table_ptr + batch_idx * stride_table_bs + page_id)
+        token_slot = (block_entry_id * PAGE_SIZE + global_seq_id % PAGE_SIZE).to(tl.int64)
+        value_offs = v_head_idx * V_HEAD_DIM + cols
+        value_mask = cols < V_HEAD_DIM
         value_tile = tl.load(
             qkv_ptr + batch_idx * stride_qkv_batch + seq_idx * stride_qkv_token + num_qk_heads * Q_HEAD_DIM +
             value_offs, mask=value_mask, other=0)
-        tl.store(v_cache_ptr + (block_entry_id + global_seq_id % PAGE_SIZE) * stride_value_per_token + value_offs,
-                 value_tile, mask=value_mask)
+        tl.store(v_cache_ptr + token_slot * stride_value_per_token + value_offs, value_tile, mask=value_mask)
 
     X = qkv_ptr + idx_0 * num_total_heads * q_head_dim + idx_1 * q_head_dim
     q_norm_rope_out_ptr = q_norm_rope_ptr + idx_0 * NUM_Q_HEADS * q_head_dim + idx_1 * q_head_dim
@@ -186,12 +185,13 @@ def rmsnorm_rope_update_kv_cache_task_compute(
         page_id = global_seq_id // PAGE_SIZE
         key_head_idx = idx_1 - NUM_Q_HEADS
         block_entry_id = tl.load(block_table_ptr + batch_idx * stride_table_bs + page_id)
+        token_slot = (block_entry_id * PAGE_SIZE + global_seq_id % PAGE_SIZE).to(tl.int64)
         tl.store(
-            k_cache_ptr + (block_entry_id + global_seq_id % PAGE_SIZE) * stride_key_per_token +
-            key_head_idx * K_HEAD_DIM + first_half_qk_offsets, new_qkv_tile_0, mask=first_qk_mask)
+            k_cache_ptr + token_slot * stride_key_per_token + key_head_idx * K_HEAD_DIM + first_half_qk_offsets,
+            new_qkv_tile_0, mask=first_qk_mask)
         tl.store(
-            k_cache_ptr + (block_entry_id + global_seq_id % PAGE_SIZE) * stride_key_per_token +
-            key_head_idx * K_HEAD_DIM + second_half_qk_offsets, new_qkv_tile_1, mask=second_qk_mask)
+            k_cache_ptr + token_slot * stride_key_per_token + key_head_idx * K_HEAD_DIM + second_half_qk_offsets,
+            new_qkv_tile_1, mask=second_qk_mask)
 
     scoreboard.release_tile(task_base_info, tile_id)
 
