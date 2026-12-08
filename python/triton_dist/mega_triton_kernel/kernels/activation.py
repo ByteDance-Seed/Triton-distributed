@@ -40,24 +40,20 @@ def act_mul_up_tile_compute(tile_id, input, output, M, N, ACT_FN, BLOCK_SIZE_M: 
     start_n = pid_n * BLOCK_SIZE_N
     offs_m = start_m + tl.arange(0, BLOCK_SIZE_M)
     offs_n = start_n + tl.arange(0, BLOCK_SIZE_N)
-    offs_m = tl.where(offs_m < M, offs_m, 0)
-    offs_n_gate = tl.where(offs_n < N, offs_n, 0)
-    offs_n_up = tl.where(offs_n < N, offs_n, 0) + N
-    offs_m = tl.max_contiguous(tl.multiple_of(offs_m, BLOCK_SIZE_M), BLOCK_SIZE_M)
-    offs_n_gate = tl.max_contiguous(tl.multiple_of(offs_n_gate, BLOCK_SIZE_N), BLOCK_SIZE_N)
-    offs_n_up = tl.max_contiguous(tl.multiple_of(offs_n_up, BLOCK_SIZE_N), BLOCK_SIZE_N)
-    gate_ptrs = input + (offs_m[:, None] * N * 2 + offs_n_gate[None, :])
-    up_ptrs = input + (offs_m[:, None] * N * 2 + offs_n_up[None, :])
-    gate = tl.load(gate_ptrs)
-    up = tl.load(up_ptrs)
+    mask = (offs_m[:, None] < M) & (offs_n[None, :] < N)
+    row_offs = offs_m[:, None].to(tl.int64)
+    gate_ptrs = input + (row_offs * (N * 2) + offs_n[None, :])
+    up_ptrs = input + (row_offs * (N * 2) + (offs_n[None, :] + N))
+    gate = tl.load(gate_ptrs, mask=mask, other=0.0)
+    up = tl.load(up_ptrs, mask=mask, other=0.0)
     if ACT_FN == tl.constexpr("silu"):
         gate = gate.to(tl.float32)
         gate = gate * (1.0 / (1.0 + tl.exp((-gate))))
         gate = gate.to(gate_ptrs.dtype.element_ty)
     ret = gate * up
     ret = ret.to(output.dtype.element_ty)
-    out_ptrs = output + (offs_m[:, None] * N + offs_n_gate[None, :])
-    tl.store(out_ptrs, ret)
+    out_ptrs = output + (row_offs * N + offs_n[None, :])
+    tl.store(out_ptrs, ret, mask=mask)
 
 
 @triton.jit
@@ -68,8 +64,8 @@ def silu_mul_up_task_compute(task_base_info: TaskBaseInfo, scoreboard: Scoreboar
     input = task_base_info.get_tensor(0)
     output = task_base_info.get_tensor(1)
 
-    M = output.size(0, 16)
-    N = output.size(1, 16)
+    M = output.size(0)
+    N = output.size(1)
     ACT_FN: tl.constexpr = tl.constexpr("silu")
     a_ptr = input.data_ptr(tl.bfloat16)
     b_ptr = output.data_ptr(tl.bfloat16)
