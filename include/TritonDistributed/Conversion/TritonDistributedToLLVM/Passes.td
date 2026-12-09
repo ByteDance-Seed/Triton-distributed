@@ -46,7 +46,7 @@ def ConvertBuiltinFuncToLLVMExt : Pass<"convert-builtin-func-to-llvm-ext", "mlir
     let dependentDialects = ["mlir::LLVM::LLVMDialect"];
 
     let options = [
-        Option<"ftz", "ftz", "bool", /*default*/"true",
+        Option<"ftz", "builtin-ftz", "bool", /*default*/"true",
                "flush denorms for math functions">,
     ];
 }
