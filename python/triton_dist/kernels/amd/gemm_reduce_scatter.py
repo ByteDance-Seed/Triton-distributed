@@ -307,12 +307,17 @@ def matmul_fuse_scatter(A: torch.Tensor, B: torch.Tensor, scatter_bufs_ptr: torc
     return compiled
 
 
-def prune_fn_by_shared_memory(config, A: torch.Tensor, *args, **kwargs):
+def prune_fn_by_shared_memory(config, A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, rank: int,
+                              num_ranks: int, *args, **kwargs):
     itemsize = A.itemsize
     gemm_config: triton.Config = config["gemm_config"]
     BLOCK_SIZE_M = gemm_config.kwargs["BLOCK_SIZE_M"]
     BLOCK_SIZE_N = gemm_config.kwargs["BLOCK_SIZE_N"]
     BLOCK_SIZE_K = gemm_config.kwargs["BLOCK_SIZE_K"]
+    M_PER_COPY_CHUNK = gemm_config.kwargs["M_PER_COPY_CHUNK"]
+    M_per_rank = A.shape[0] // num_ranks
+    if M_per_rank % M_PER_COPY_CHUNK != 0:
+        return False
     num_stages = max(0, gemm_config.num_stages - 1)
     shared_mem_size = num_stages * (BLOCK_SIZE_M * BLOCK_SIZE_K * itemsize + BLOCK_SIZE_N * BLOCK_SIZE_K * itemsize)
     device = torch.cuda.current_device()
@@ -321,8 +326,8 @@ def prune_fn_by_shared_memory(config, A: torch.Tensor, *args, **kwargs):
     return True
 
 
-def key_fn(A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, *args, **kwargs):
-    return triton_dist.tune.to_hashable(A), triton_dist.tune.to_hashable(B), output_dtype
+def key_fn(A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, rank: int, num_ranks: int, *args, **kwargs):
+    return triton_dist.tune.to_hashable(A), triton_dist.tune.to_hashable(B), output_dtype, num_ranks
 
 
 DEFAULT_GEMM_CONFIG = get_hip_autotune_config()[0]
