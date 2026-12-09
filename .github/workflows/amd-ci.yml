@@ -8,76 +8,11 @@ on:
 
 jobs:
   amd-unit-test:
-    name: Build and Test on AMD GPUs
+    name: rocSHMEM ROCm 7.14 Unit Tests
     runs-on: "amd-gfx942-mi325"
-    timeout-minutes: 90
+    timeout-minutes: 120
     container:
-        image: rocm/pytorch:rocm7.1_ubuntu24.04_py3.12_pytorch_release_2.7.1
-        options: >-
-          --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --group-add video --user root
-          --volume /home/runner/.triton:/github/home/.triton --shm-size=512MB
-    env:
-      TRITON_BUILD_WITH_CLANG_LLD: "TRUE"
-      TRITON_USE_ASSERT_ENABLED_LLVM: "TRUE"
-      PYTHON: "python3"
-      TRITON_BUILD_PROTON: "0"
-
-    steps:
-      - name: Install dependencies
-        timeout-minutes: 15
-        run: |
-          rm -f /usr/local/bin/cmake
-          apt-get update -y && apt install -y libopenmpi-dev git cython3 ibverbs-utils openmpi-bin libopenmpi-dev libpci-dev libdw1 locales cmake miopen-hip autoconf libtool flex bison ninja-build clang lld
-          pip3 install -i https://test.pypi.org/simple hip-python>=7.1 # (or whatever Rocm version you have)
-          pip3 install pybind11
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          submodules: 'true'
-      - name: Cache rocSHMEM and Triton artifacts
-        uses: actions/cache@v4
-        with:
-          path: |
-            3rdparty/rocm-systems
-            /github/home/.triton
-          key: amd-ci-unit-${{ hashFiles('.gitmodules') }}
-      - name: Build rocmshmem bind
-        timeout-minutes: 20
-        run: |
-          bash ./shmem/rocshmem_bind/build.sh
-      - name: Build triton-distributed
-        timeout-minutes: 50
-        run: |
-          pip3 install -e python --verbose --no-build-isolation --use-pep517
-      - name: Unit tests
-        timeout-minutes: 25
-        run: |
-          # rocshmem api tests
-          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_rocshmem_api.py
-          # distributed ops
-          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_distributed-notify-wait.py
-          # ag gemm
-          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ag_gemm_intra_node.py 8192 11008 4096
-          # gemm rs
-          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_rs_intra_node.py 8192 4096 12288
-          # mori shmem api tests (ring_put has been flaky on 8-GPU GitHub runners)
-          api_ok=0
-          for i in 1 2 3; do
-            if TRITON_DIST_SHMEM_BACKEND=mori_shmem bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_mori_shmem_api.py; then
-              api_ok=1
-              break
-            fi
-            echo "unit MoRI API test attempt ${i} failed, retrying"
-          done
-          [ "${api_ok}" = 1 ]
-          # mori shmem bw tests
-          TRITON_DIST_SHMEM_BACKEND=mori_shmem bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_mori_shmem_bw.py
-  amd-e2e-test:
-    name: Build and Test on AMD GPUs
-    runs-on: "amd-gfx942-mi325"
-    timeout-minutes: 90
-    container:
-        image: rocm/pytorch:rocm7.1_ubuntu24.04_py3.12_pytorch_release_2.7.1
+        image: rocm/pytorch:rocm7.14_ubuntu26.04_py3.14_pytorch_release_2.12.0
         options: >-
           --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --group-add video --user root
           --volume /home/runner/.triton:/github/home/.triton --shm-size=512MB
@@ -87,14 +22,18 @@ jobs:
       PYTHON: "python3"
       TRITON_BUILD_PROTON: "0"
       TRITON_DIST_SHMEM_BACKEND: "rocshmem"
+      ROCSHMEM_BACKEND: "IPC"
+      ROCSHMEM_GPU_TARGETS: "gfx942"
+      ARNOLD_WORKER_GPU: "2"
 
     steps:
       - name: Install dependencies
         timeout-minutes: 15
         run: |
-          apt-get update -y && apt install -y libopenmpi-dev cmake miopen-hip autoconf libtool flex bison ninja-build clang lld
-          pip3 install -i https://test.pypi.org/simple hip-python>=7.1 # (or whatever Rocm version you have)
-          pip3 install pybind11 psutil huggingface_hub
+          apt-get update -y && apt install -y libopenmpi-dev g++-16 git cython3 ibverbs-utils openmpi-bin libpci-dev libdw1 locales cmake autoconf libtool flex bison ninja-build clang lld
+          python3 -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch 'rocm[devel]==7.14.0'
+          rocm-sdk init
+          python3 -m pip install pybind11 pytest
       - name: Checkout
         uses: actions/checkout@v4
         with:
@@ -105,15 +44,96 @@ jobs:
           path: |
             3rdparty/rocm-systems
             /github/home/.triton
-          key: amd-ci-e2e-${{ hashFiles('.gitmodules') }}
-      - name: Build rocmshmem bind
+          key: amd-ci-unit-rocm714-${{ hashFiles('shmem/rocshmem_bind/build.sh', 'scripts/build_triton.sh', 'plugin/patches/**') }}
+      - name: Build rocshmem4py
         timeout-minutes: 20
         run: |
           bash ./shmem/rocshmem_bind/build.sh
       - name: Build triton-distributed
         timeout-minutes: 50
         run: |
-          pip3 install -e python --verbose --no-build-isolation --use-pep517
+          MAX_JOBS=64 python3 -m pip install -e python --verbose --no-build-isolation --use-pep517
+          PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
+          from triton_dist import _plugin
+
+          assert _plugin.find_plugin()
+          assert _plugin.require_ext_module()
+          print(_plugin.find_plugin())
+          PY
+      - name: Unit tests
+        timeout-minutes: 25
+        run: |
+          python3 -m pytest -q ./python/triton_dist/test/amd/test_rocshmem_bitcode_resolver.py
+          # rocshmem host/device API, ordinary Triton JIT, and first-launch graph capture
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_rocshmem_api.py
+          # distributed notify/wait
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_distributed-notify-wait.py
+          # standalone AllGather correctness
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_allgather.py --nbytes_per_rank 1M --iters 2 --warmup_iters 1
+          # barrier and put-signal
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_barrier_all.py
+          bash ./scripts/launch_amd.sh --nproc_per_node 2 ./python/triton_dist/test/amd/test_put_signal.py
+          # ag gemm
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ag_gemm_intra_node.py 8192 11008 4096 --check --iters 2 --warmup 1
+          # gemm ar
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_ar_intra_node.py 8192 8192 29568 --iters 2 --warmup 1
+          # gemm rs
+          # Small shape exercises rank-swizzle autotune pruning.
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_rs_intra_node.py 512 512 512 --check --iters 1 --verify-iters 3
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_rs_intra_node.py 8192 4096 12288 --check --iters 1 --verify-iters 1
+  amd-e2e-test:
+    name: rocSHMEM ROCm 7.14 E2E Tests
+    runs-on: "amd-gfx942-mi325"
+    timeout-minutes: 120
+    container:
+        image: rocm/pytorch:rocm7.14_ubuntu26.04_py3.14_pytorch_release_2.12.0
+        options: >-
+          --device=/dev/kfd --device=/dev/dri --security-opt seccomp=unconfined --group-add video --user root
+          --volume /home/runner/.triton:/github/home/.triton --shm-size=512MB
+    env:
+      TRITON_BUILD_WITH_CLANG_LLD: "TRUE"
+      TRITON_USE_ASSERT_ENABLED_LLVM: "TRUE"
+      PYTHON: "python3"
+      TRITON_BUILD_PROTON: "0"
+      TRITON_DIST_SHMEM_BACKEND: "rocshmem"
+      ROCSHMEM_BACKEND: "IPC"
+      ROCSHMEM_GPU_TARGETS: "gfx942"
+      ARNOLD_WORKER_GPU: "8"
+
+    steps:
+      - name: Install dependencies
+        timeout-minutes: 15
+        run: |
+          apt-get update -y && apt install -y libopenmpi-dev g++-16 git cython3 ibverbs-utils openmpi-bin libpci-dev libdw1 locales cmake autoconf libtool flex bison ninja-build clang lld
+          python3 -m pip install --index-url https://repo.amd.com/rocm/whl-multi-arch 'rocm[devel]==7.14.0'
+          rocm-sdk init
+          python3 -m pip install pybind11 psutil huggingface_hub
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: 'true'
+      - name: Cache rocSHMEM and Triton artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            3rdparty/rocm-systems
+            /github/home/.triton
+          key: amd-ci-e2e-rocm714-${{ hashFiles('shmem/rocshmem_bind/build.sh', 'scripts/build_triton.sh', 'plugin/patches/**') }}
+      - name: Build rocshmem4py
+        timeout-minutes: 20
+        run: |
+          bash ./shmem/rocshmem_bind/build.sh
+      - name: Build triton-distributed
+        timeout-minutes: 50
+        run: |
+          MAX_JOBS=64 python3 -m pip install -e python --verbose --no-build-isolation --use-pep517
+          PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
+          from triton_dist import _plugin
+
+          assert _plugin.find_plugin()
+          assert _plugin.require_ext_module()
+          print(_plugin.find_plugin())
+          PY
       - name: E2E tests
         timeout-minutes: 25
         env:
@@ -131,6 +151,14 @@ jobs:
           # CUDA_GRAPH=1 bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_tp_e2e.py --bsz 4096 --seq_len 128 --model Qwen/Qwen3-32B --mode decode
           # CUDA_GRAPH=1 bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_e2e_inference.py --bsz 4096 --gen_len 128 --max_length 150
           # CUDA_GRAPH=1 bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_e2e_inference.py --bsz 4096 --gen_len 128 --max_length 150 --triton_dist
+      - name: Multi-rank AG-GEMM correctness
+        timeout-minutes: 15
+        run: |
+          for ranks in 2 4 8; do
+            ARNOLD_WORKER_GPU="${ranks}" bash ./scripts/launch_amd.sh \
+              ./python/triton_dist/test/amd/test_ag_gemm_intra_node.py \
+              8192 8192 29568 --check --iters 2 --warmup 1
+          done
   amd-mori-test:
     name: Build and Test on AMD GPUs with MoRI SHMEM
     runs-on: "amd-gfx942-mi325"
@@ -202,4 +230,3 @@ jobs:
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ep_ll_a2a.py --check -M 64 -N 7168 -G 256 --topk 8
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ep_ll_a2a.py -M 64 -N 7168 -G 256 --topk 8 --rounds 3
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ep_ll_a2a.py -M 128 -N 7168 -G 256 --topk 8 --rounds 3
-
