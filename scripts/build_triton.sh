@@ -73,7 +73,8 @@ fi
 
 export TRITON_EXT_ENABLED=1
 _TRITON_HIDE_MAP="${SCRIPT_DIR}/triton_hide_libstdcxx.map"
-export LDFLAGS="-Wl,--version-script=${_TRITON_HIDE_MAP} ${LDFLAGS}"
+_TRITON_SHARED_LINK_FLAGS="-fuse-ld=lld -Wl,--version-script=${_TRITON_HIDE_MAP} -Wl,-Bsymbolic"
+export TRITON_APPEND_CMAKE_ARGS="${TRITON_APPEND_CMAKE_ARGS:-} -DCMAKE_SHARED_LINKER_FLAGS='${_TRITON_SHARED_LINK_FLAGS}'"
 
 # Triton builds with -Werror. With TRITON_EXT_ENABLED=1 the -fvisibility=hidden
 # default is dropped, which surfaces a -Wattributes diagnostic in 3.7.1's
@@ -82,7 +83,7 @@ export LDFLAGS="-Wl,--version-script=${_TRITON_HIDE_MAP} ${LDFLAGS}"
 # pure source-cleanliness issue upstream fixed later. Disable just that warning
 # via CXXFLAGS (read by CMake into CMAKE_CXX_FLAGS *before* triton appends
 # -Werror, so the now-disabled warning is never escalated to an error). No
-# Triton source is patched.
+# additional Triton source patch is needed for this warning.
 export CXXFLAGS="-Wno-attributes ${CXXFLAGS}"
 
 # Local version label so the patched wheel is distinguishable from a stock PyPI
