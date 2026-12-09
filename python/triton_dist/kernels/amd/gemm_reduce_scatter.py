@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 from typing import List
 
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor_list_intra_node, free_tensor
 import triton_dist
 import triton_dist.tune
 from triton_dist.kernels.amd.common_ops import barrier_all_on_stream
@@ -386,6 +386,18 @@ class GEMMReduceScatterTensorParallelContext:
     sync_bufs: List[torch.Tensor]
     output_dtype: torch.dtype
     fuse_scatter: bool
+    tp_group: torch.distributed.ProcessGroup
+    _closed: bool = dataclasses.field(default=False, init=False, repr=False)
+
+    def close(self) -> None:
+        """Collectively release the rocSHMEM allocations owned by this rank."""
+        if self._closed:
+            return
+        torch.cuda.synchronize()
+        torch.distributed.barrier(self.tp_group)
+        free_tensor(self.sync_bufs[self.rank])
+        free_tensor(self.scatter_bufs[self.rank])
+        self._closed = True
 
 
 def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, tp_group: torch.distributed.ProcessGroup,
@@ -406,12 +418,12 @@ def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, t
     if not fuse_scatter:
         raise NotImplementedError()
 
-    sync_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([num_ranks], torch.int32)
+    sync_bufs = create_tensor_list_intra_node([num_ranks], torch.int32)
     sync_bufs[rank].fill_(0)
     sync_bufs_ptr = torch.tensor([t.data_ptr() for t in sync_bufs], device=torch.cuda.current_device(),
                                  requires_grad=False)
 
-    scatter_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([max_M, N], output_dtype)
+    scatter_bufs = create_tensor_list_intra_node([max_M, N], output_dtype)
     scatter_bufs_ptr = torch.tensor([t.data_ptr() for t in scatter_bufs], device=torch.cuda.current_device(),
                                     requires_grad=False)
     torch.cuda.synchronize()
@@ -425,6 +437,7 @@ def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, t
         sync_bufs=sync_bufs,
         output_dtype=output_dtype,
         fuse_scatter=fuse_scatter,
+        tp_group=tp_group,
     )
     return ret
 

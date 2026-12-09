@@ -41,7 +41,7 @@ import torch
 
 import triton_dist
 import triton.language as tl
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor, free_tensor
 from triton_dist.language.extra.language_extra import __syncthreads, tid
 from triton_dist.language.extra import libshmem_device
 from triton_dist.profiler_utils import perf_func
@@ -61,9 +61,7 @@ class AllGatherContext:
 
 @triton_dist.jit(do_not_specialize=["rank", "signal_value"])
 def all_gather_push_1d_kernel(symm_ptr, bytes_per_rank, symm_flag,
-                              WORLD_SIZE: tl.constexpr, rank, signal_value,
-                              ctx):
-    libshmem_device.set_rocshmem_ctx(ctx)
+                              WORLD_SIZE: tl.constexpr, rank, signal_value):
     pid = tl.program_id(0)
     thread_idx = tid(0)
     # there are WORLD_SIZE programs processing different data.
@@ -100,11 +98,10 @@ def all_gather_push_1d_kernel(symm_ptr, bytes_per_rank, symm_flag,
 
 def all_gather_push_1d(ctx: AllGatherContext, symm_buffer: torch.Tensor):
     ctx.signal_value += 1
-    rctx = pyrocshmem.rocshmem_get_device_ctx()
     all_gather_push_1d_kernel[(ctx.num_ranks, )](
         symm_buffer, symm_buffer.nbytes // ctx.num_ranks,
         ctx.symm_signals[ctx.signal_value % 2], ctx.num_ranks, ctx.rank,
-        ctx.signal_value, rctx)
+        ctx.signal_value)
     return symm_buffer
 
 
@@ -180,7 +177,7 @@ nbytes = 8 * 1024  # total bytes for AllGather
 # use nvshmem_create_tensor as a torch-friendly wrapper of nvshmem_malloc.
 # since our implementation does not wait for other peers done, so a double buffer is
 # used to avoid data corupt when all_gather kernels are in different phases.
-symm_ag_buffer = pyrocshmem.rocshmem_create_tensor((2, nbytes), torch.int8)
+symm_ag_buffer = create_tensor((2, nbytes), torch.int8)
 
 # keep some veriables here
 ctx = AllGatherContext(
@@ -189,7 +186,7 @@ ctx = AllGatherContext(
     num_ranks=WORLD_SIZE,
     num_nodes=NNODES,
     symm_signals=[
-        pyrocshmem.rocshmem_create_tensor((1, ), NVSHMEM_SIGNAL_DTYPE)
+        create_tensor((1, ), NVSHMEM_SIGNAL_DTYPE)
         for _ in range(2)
     ],
     signal_value=10,
@@ -202,7 +199,10 @@ perf_ag(
     ctx,
 )
 
-del symm_ag_buffer
-del ctx.symm_signals
+torch.cuda.synchronize()
+torch.distributed.barrier(TP_GROUP)
+free_tensor(symm_ag_buffer)
+for signal in ctx.symm_signals:
+    free_tensor(signal)
 
 finalize_distributed()

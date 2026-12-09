@@ -28,7 +28,7 @@ import triton.language as tl
 import triton_dist.language as dl
 from triton_dist.utils import dist_print, initialize_distributed, finalize_distributed
 from triton_dist.kernels.amd.common_ops import barrier_all_on_stream
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor, free_tensor
 import triton_dist
 from triton_dist.language.extra.hip.language_extra import tid, st, __syncthreads
 
@@ -118,10 +118,10 @@ def main(TP_GROUP):
     num_ranks = TP_GROUP.size()
 
     # The created tensor is by-default on current cuda device
-    queue = pyrocshmem.rocshmem_create_tensor((QUEUE_SIZE * BLOCK_SIZE, ), torch.float32)
+    queue = create_tensor((QUEUE_SIZE * BLOCK_SIZE, ), torch.float32)
     queue.fill_(-1)
     # Currently we use `store.release.u32` to impl notify signal, dl.notify requires 64bit unsigned signal type,
-    signal = pyrocshmem.rocshmem_create_tensor((QUEUE_SIZE, ), torch.int32)
+    signal = create_tensor((QUEUE_SIZE, ), torch.int32)
     signal.fill_(0)  # The initial value of signal should be 0s
 
     # You need a barrier all to make sure the above initialization
@@ -170,6 +170,11 @@ def main(TP_GROUP):
         assert torch.allclose(output_data, golden, atol=1e-5, rtol=1e-5)
         if iters == NUM_REPEAS - 1:
             dist_print(f"rank{rank} Passed✅!", need_sync=True, allowed_ranks=list(range(num_ranks)))
+
+    torch.cuda.synchronize()
+    torch.distributed.barrier(TP_GROUP)
+    free_tensor(queue)
+    free_tensor(signal)
 
 
 # Initialize the distributed system

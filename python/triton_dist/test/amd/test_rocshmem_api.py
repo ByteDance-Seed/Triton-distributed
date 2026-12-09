@@ -26,16 +26,18 @@ import argparse
 import os
 from functools import partial
 
+import rocshmem4py
 import triton
 import torch
-import pyrocshmem
 from hip import hip
 import triton.language as tl
 import triton_dist
 import triton_dist.language as dl
 from triton_dist.language.extra import libshmem_device
 from triton_dist.profiler_utils import get_torch_prof_ctx, perf_func
-from triton_dist.utils import HIP_CHECK, initialize_distributed, finalize_distributed, rocshmem_barrier_all_on_stream
+from triton_dist.rocshmem import create_tensor, create_tensor_list_intra_node, free_tensor
+from triton_dist.utils import (HIP_CHECK, finalize_distributed, initialize_distributed,
+                               init_rocshmem_by_torch_process_group, rocshmem_barrier_all_on_stream)
 
 WORLD_SIZE = int(os.environ.get("WORLD_SIZE", 1))
 LOCAL_WORLD_SIZE = int(os.environ.get("LOCAL_WORLD_SIZE", 1))
@@ -43,11 +45,16 @@ RANK = int(os.environ.get("RANK", 0))
 LOCAL_RANK = int(os.environ.get("LOCAL_RANK", 0))
 
 
+def _free_tensor_sync(tensor: torch.Tensor) -> None:
+    torch.cuda.synchronize()
+    torch.distributed.barrier()
+    free_tensor(tensor)
+
+
 def test_rocshmem_device():
 
     @triton_dist.jit
-    def _rocshmem_device(comm_buf, ctx, ptr):
-        libshmem_device.set_rocshmem_ctx(ctx)
+    def _rocshmem_device(comm_buf, ptr):
         mype = dl.rank()
         npes = dl.num_ranks()
 
@@ -58,9 +65,7 @@ def test_rocshmem_device():
         tl.store(comm_buf, npes)
 
     @triton_dist.jit
-    def _rocshmem_put(ptr, ctx):
-        libshmem_device.set_rocshmem_ctx(ctx)
-
+    def _rocshmem_put(ptr):
         mype = libshmem_device.my_pe()
         npes = libshmem_device.n_pes()
         peer = (mype + 1) % npes
@@ -68,9 +73,7 @@ def test_rocshmem_device():
         libshmem_device.int_p(ptr, mype, peer)
 
     @triton_dist.jit
-    def _rocshmem_get_put_symm_at(local_ptr, ctx):
-        libshmem_device.set_rocshmem_ctx(ctx)
-
+    def _rocshmem_get_put_symm_at(local_ptr):
         mype = libshmem_device.my_pe()
         npes = libshmem_device.n_pes()
         pid = tl.program_id(axis=0)
@@ -85,13 +88,12 @@ def test_rocshmem_device():
 
     print("**test_rocshmem_device start!")
 
-    mype = pyrocshmem.rocshmem_my_pe()
-    npes = pyrocshmem.rocshmem_n_pes()
-    ctx = pyrocshmem.rocshmem_get_device_ctx()
-    comm_buf = pyrocshmem.rocshmem_create_tensor((2, ), torch.int32)
+    mype = rocshmem4py.rocshmem_my_pe()
+    npes = rocshmem4py.rocshmem_n_pes()
+    comm_buf = create_tensor((2, ), torch.int32)
 
     torch.distributed.barrier()
-    _rocshmem_device[(1, )](comm_buf, ctx, comm_buf.data_ptr())
+    _rocshmem_device[(1, )](comm_buf, comm_buf.data_ptr())
     torch.distributed.barrier()
     torch.cuda.synchronize()
 
@@ -104,9 +106,9 @@ def test_rocshmem_device():
     else:
         print(f"✅ _rocshmem_device #{mype} pass")
 
-    put_buf = pyrocshmem.rocshmem_create_tensor((1, ), torch.int32)
+    put_buf = create_tensor((1, ), torch.int32)
     torch.distributed.barrier()
-    _rocshmem_put[(1, )](put_buf, ctx)
+    _rocshmem_put[(1, )](put_buf)
     torch.distributed.barrier()
     torch.cuda.synchronize()
 
@@ -115,13 +117,13 @@ def test_rocshmem_device():
     nelems_per_rank = 4
     n_elements = npes * nelems_per_rank
 
-    put_bufs = pyrocshmem.rocshmem_create_tensor((n_elements, ), torch.int32)
+    put_bufs = create_tensor((n_elements, ), torch.int32)
     ref_tensor = torch.arange(n_elements, dtype=torch.int32).cuda()
     put_bufs[nelems_per_rank * mype:nelems_per_rank * (mype + 1)].copy_(ref_tensor[nelems_per_rank *
                                                                                    mype:nelems_per_rank * (mype + 1)])
 
     torch.distributed.barrier()
-    _rocshmem_get_put_symm_at[(1, )](put_bufs, ctx)
+    _rocshmem_get_put_symm_at[(1, )](put_bufs)
     torch.distributed.barrier()
     torch.cuda.synchronize()
 
@@ -135,27 +137,46 @@ def test_rocshmem_device():
     else:
         print(f"✅ RANK[{mype}] check passed")
 
+    _free_tensor_sync(comm_buf)
+    _free_tensor_sync(put_buf)
+    _free_tensor_sync(put_bufs)
+
+
+def test_triton_jit_without_initialized_shmem():
+
+    @triton_dist.jit
+    def _install_global_post_compile_hook(output):
+        tl.store(output, 0)
+
+    @triton.jit
+    def _plain_triton_kernel(output):
+        tl.store(output, 42)
+
+    assert _install_global_post_compile_hook is not None
+    output = torch.empty((1, ), dtype=torch.int32, device="cuda")
+    _plain_triton_kernel[(1, )](output)
+    torch.testing.assert_close(output, torch.tensor([42], dtype=torch.int32, device="cuda"))
+
 
 def test_rocshmem_basic():
 
     @triton.jit
-    def _rocshmem_basic(comm_buf, ctx, mype, npes):
+    def _rocshmem_basic(comm_buf, mype, npes):
         tl.store(comm_buf, mype)
         comm_buf += 1
         tl.store(comm_buf, npes)
 
     print("**rocshmem basic start!")
 
-    mype = pyrocshmem.rocshmem_my_pe()
-    npes = pyrocshmem.rocshmem_n_pes()
+    mype = rocshmem4py.rocshmem_my_pe()
+    npes = rocshmem4py.rocshmem_n_pes()
 
-    ctx = pyrocshmem.rocshmem_get_device_ctx()
-    comm_buf = pyrocshmem.rocshmem_create_tensor((2, ), torch.int32)
+    comm_buf = create_tensor((2, ), torch.int32)
 
     # torch.distributed.barrier()
-    _rocshmem_basic[(1, )](comm_buf, ctx, mype, npes)
+    _rocshmem_basic[(1, )](comm_buf, mype, npes)
     # torch.distributed.barrier()
-    pyrocshmem.rocshmem_barrier_all_on_stream(torch.cuda.current_stream().cuda_stream)
+    rocshmem4py.rocshmem_barrier_all_on_stream(torch.cuda.current_stream().cuda_stream)
     torch.cuda.synchronize()
 
     print(f"mype#: {mype} comm_buffs: {comm_buf}")
@@ -168,6 +189,51 @@ def test_rocshmem_basic():
     else:
         print(f"✅ _rocshmem_basic #{mype} pass")
 
+    _free_tensor_sync(comm_buf)
+
+
+def test_rocshmem_graph_capture_first_launch():
+
+    @triton_dist.jit
+    def _rocshmem_graph_kernel(output):
+        tl.store(output, libshmem_device.my_pe() + 42)
+
+    mype = rocshmem4py.rocshmem_my_pe()
+    output = create_tensor((1, ), torch.int32)
+    output.zero_()
+
+    capture_stream = torch.cuda.Stream()
+    capture_stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+
+    module_init_calls = []
+    module_init = rocshmem4py.rocshmem_hipmodule_init
+
+    def tracked_module_init(module, stream):
+        module_init_calls.append((module, stream))
+        return module_init(module, stream)
+
+    rocshmem4py.rocshmem_hipmodule_init = tracked_module_init
+    try:
+        with torch.cuda.stream(capture_stream):
+            graph.capture_begin()
+            _rocshmem_graph_kernel[(1, )](output)
+            graph.capture_end()
+    finally:
+        rocshmem4py.rocshmem_hipmodule_init = module_init
+
+    torch.cuda.current_stream().wait_stream(capture_stream)
+    output.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(output, torch.tensor([mype + 42], dtype=torch.int32, device="cuda"))
+    assert len(module_init_calls) == 1
+    assert module_init_calls[0][1] == capture_stream.cuda_stream
+    print(f"✅ _rocshmem_graph_capture_first_launch #{mype} pass")
+
+    _free_tensor_sync(output)
+
 
 def test_rocshmem_barrier_default_stream():
     # `stream=None` is the documented default of rocshmem_barrier_all_on_stream
@@ -177,7 +243,7 @@ def test_rocshmem_barrier_default_stream():
     # stream instead of raising.
     print("**rocshmem barrier default stream start!")
 
-    mype = pyrocshmem.rocshmem_my_pe()
+    mype = rocshmem4py.rocshmem_my_pe()
 
     rocshmem_barrier_all_on_stream()
     torch.cuda.synchronize()
@@ -188,13 +254,13 @@ def test_rocshmem_barrier_default_stream():
 def test_rocshmem_memcpy():
     print("**rocshmem memcpy start!")
 
-    mype = pyrocshmem.rocshmem_my_pe()
-    npes = pyrocshmem.rocshmem_n_pes()
+    mype = rocshmem4py.rocshmem_my_pe()
+    npes = rocshmem4py.rocshmem_n_pes()
     peer = (mype + 1) % npes
 
     nelems_per_rank = 1024 * 1024
 
-    comm_buffs = pyrocshmem.rocshmem_create_tensor_list_intra_node([nelems_per_rank], torch.int32)
+    comm_buffs = create_tensor_list_intra_node([nelems_per_rank], torch.int32)
     comm_buffs[mype].fill_(0)
 
     torch.cuda.synchronize()
@@ -204,7 +270,7 @@ def test_rocshmem_memcpy():
     ag_streams = [torch.cuda.Stream(priority=-1) for i in range(npes)]
 
     torch.cuda.synchronize()
-    pyrocshmem.rocshmem_barrier_all_on_stream(cur_stream.cuda_stream)
+    rocshmem4py.rocshmem_barrier_all_on_stream(cur_stream.cuda_stream)
 
     with torch.cuda.stream(ag_streams[mype]):
         for i in range(npes):
@@ -226,7 +292,7 @@ def test_rocshmem_memcpy():
             HIP_CHECK(cp_res)
 
     torch.cuda.synchronize()
-    pyrocshmem.rocshmem_barrier_all_on_stream(cur_stream.cuda_stream)
+    rocshmem4py.rocshmem_barrier_all_on_stream(cur_stream.cuda_stream)
 
     try:
         torch.testing.assert_close(comm_buffs[peer], one)
@@ -235,6 +301,8 @@ def test_rocshmem_memcpy():
         raise (e)
     else:
         print(f"✅ _rocshmem_memcpy #{mype} - Check tensor_list pass")
+
+    _free_tensor_sync(comm_buffs[mype])
 
 
 def parse_args():
@@ -251,13 +319,19 @@ if __name__ == "__main__":
     args = parse_args()
     nbytes = 1024 * 1024 * 4
 
-    TP_GROUP = initialize_distributed()
+    TP_GROUP = initialize_distributed(initialize_shmem=False)
+
+    test_triton_jit_without_initialized_shmem()
+
+    init_rocshmem_by_torch_process_group(TP_GROUP)
 
     test_rocshmem_basic()
 
     test_rocshmem_barrier_default_stream()
 
     test_rocshmem_device()
+
+    test_rocshmem_graph_capture_first_launch()
 
     test_rocshmem_memcpy()
 

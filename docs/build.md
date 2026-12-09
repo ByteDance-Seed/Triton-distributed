@@ -8,8 +8,8 @@
 We recommend installation in [Nvidia PyTorch container](https://catalog.ngc.nvidia.com/orgs/nvidia/containers/pytorch/tags).
 
 #### if for AMD GPU:
-- ROCM 7.1
-- Torch 2.7.1 with ROCM support
+- ROCm 7.14
+- Torch with ROCm support
 
 
 
@@ -126,58 +126,99 @@ See [Running Tests](testing.md) for the maintained commands to run each test cat
 ### Run All The Tutorials
 See examples in the `tutorials` directory at the project root.
 
-## To use Triton-distributed with the AMD backend:
-Starting from the rocm/pytorch:rocm7.1_ubuntu24.04_py3.12_pytorch_release_2.7.1 Docker container
-#### AMD Build Steps
-0. Detect your GPU architecture and export it.
-```sh
-# e.g. gfx950 for MI350, gfx942 for MI300
-python3 -c "import torch; print(torch.cuda.get_device_properties(0).gcnArchName.split(':')[0])"
-export BITCODE_LIB_ARCH=gfx950   # ← replace with the value printed above
-```
-If this environment variable is not set, the default value is "gfx942"
+## To use Triton-distributed with the AMD backend
 
-1. Clone the repo
+The supported ROCm 7.14 flow consumes the release SDK artifacts instead of
+building rocSHMEM inside this repository. Start from
+`rocm/pytorch:rocm7.14_ubuntu26.04_py3.14_pytorch_release_2.12.0`, or an
+equivalent environment with a matching PyTorch installation.
+
+### AMD Build Steps
+
+1. Clone the repository and initialize its tracked submodules.
+
 ```sh
 git clone https://github.com/ByteDance-Seed/Triton-distributed.git
-```
-2. Update submodules
-```sh
-cd Triton-distributed/
+cd Triton-distributed
 git submodule update --init --recursive
 ```
-If you are updating an old repo, there may be issues if the rocshmem submodule is still present. Erase it if necessary:
+
+2. Install build dependencies and expand the ROCm 7.14 development SDK.
+
 ```sh
-rm -rf 3rdparty/rocshmem # only for updated repo
+apt-get update -y
+apt-get install -y \
+  autoconf bison clang cmake cython3 flex g++-16 git ibverbs-utils libdw1 libibverbs-dev \
+  libopenmpi-dev libpci-dev libtool lld locales ninja-build openmpi-bin
+
+python3 -m pip install \
+  --index-url https://repo.amd.com/rocm/whl-multi-arch \
+  'rocm[devel]==7.14.0'
+rocm-sdk init
+python3 -m pip install pybind11
 ```
-3. Install dependencies
+
+The SDK provides the rocSHMEM headers, CMake package, `librocshmem.a`, and
+architecture-specific `librocshmem_device_<gfx-arch>.bc`. Triton-distributed
+selects device bitcode from the launch device's `gcnArchName`; no architecture
+environment variable is required.
+
+3. Build the pinned upstream `rocshmem4py` source against the installed SDK.
+
+```sh
+export TRITON_DIST_SHMEM_BACKEND=rocshmem
+export ROCSHMEM_BACKEND=IPC
+export ROCSHMEM_GPU_TARGETS=gfx942  # optional: restrict the binding to this runner architecture
+bash ./shmem/rocshmem_bind/build.sh
+```
+
+The source is the `python/rocshmem` sparse path of `ROCm/rocm-systems`, pinned
+by the default `ROCSHMEM4PY_REF` in `shmem/rocshmem_bind/build.sh`. Set
+`ROCSHMEM4PY_REF` and `ROCSHMEM4PY_REPOSITORY`, or point
+`ROCSHMEM4PY_SOURCE_DIR` at an existing checkout, to test another revision.
+The script does not build rocSHMEM or device bitcode; it links the binding
+against the installed SDK and checks that it loads the same HIP runtime.
+
+4. Build Triton 3.7.1 and the Triton-distributed out-of-tree plugin.
+
+The build keeps Triton's pinned LLVM asset and binds libtriton's internal
+references locally. This prevents ROCm PyTorch's LLVM symbols from interposing
+while preserving the exported Triton/MLIR/LLVM API required by the plugin.
+
 ```sh
 export TRITON_BUILD_WITH_CLANG_LLD=TRUE
 export TRITON_USE_ASSERT_ENABLED_LLVM=TRUE
 export TRITON_BUILD_PROTON=0
-rm -f /usr/local/bin/cmake
-apt-get update -y
-apt install -y libopenmpi-dev git cython3 ibverbs-utils openmpi-bin libopenmpi-dev libpci-dev libdw1 locales cmake miopen-hip autoconf libtool flex ninja-build clang lld
-python3 -m pip install -i https://test.pypi.org/simple 'hip-python>=7.1' # (or whatever Rocm version you have)
-pip3 install pybind11
-bash ./shmem/rocshmem_bind/build.sh
+MAX_JOBS=64 python3 -m pip install -e python \
+  --verbose --no-build-isolation --use-pep517
 ```
-4. Build Triton-distributed
-```sh
-# Uninstall the original Triton
-pip3 uninstall -y triton
 
-pip3 install -e python --verbose --no-build-isolation --use-pep517
+5. Verify the plugin through the current out-of-tree entry points.
+
+```sh
+PYTHONPATH="$PWD/python${PYTHONPATH:+:$PYTHONPATH}" python3 - <<'PY'
+from triton_dist import _plugin
+
+print(_plugin.find_plugin())
+print(_plugin.require_ext_module())
+PY
 ```
+
 ### Test AMD Installation
-#### GEMM ReduceScatter example on single node
+
 ```sh
-bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ag_gemm_intra_node.py 8192 8192 29568
+python3 -m pytest -q python/triton_dist/test/amd/test_rocshmem_bitcode_resolver.py
+bash ./scripts/launch_amd.sh --nproc_per_node 2 \
+  ./python/triton_dist/test/amd/test_rocshmem_api.py
+bash ./scripts/launch_amd.sh --nproc_per_node 2 \
+  ./python/triton_dist/test/amd/test_distributed-notify-wait.py
+bash ./scripts/launch_amd.sh --nproc_per_node 2 \
+  ./python/triton_dist/test/amd/test_allgather.py \
+  --nbytes_per_rank 1M --iters 2 --warmup_iters 1
 ```
-and see the following (reduced) output
-```sh
-✅ Triton and Torch match
-```
+
+MORI remains a separate backend and build flow; see its dedicated CI job for
+coverage.
 
 ## To use Triton-distributed with the Ascend backend
 

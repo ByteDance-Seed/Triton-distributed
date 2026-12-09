@@ -189,7 +189,10 @@ if __name__ == "__main__":
                 except Exception as e:
                     raise e
         print(f"RANK[{RANK}]: pass.")
-        exit(0)
+        dist_gemm_rs_op.ctx.close()
+        del dist_gemm_rs_op
+        finalize_distributed()
+        raise SystemExit(0)
 
     ctx = get_torch_prof_ctx(args.profile)
     input, weight, bias = _make_data(args.M)
@@ -220,9 +223,6 @@ if __name__ == "__main__":
     dist_print(f"#{RANK} dist-triton {dist_triton_perf:0.3f} ms/iter " \
             f"torch {torch_perf:0.3f} ms/iter", need_sync=True, allowed_ranks=list(range(WORLD_SIZE)))
 
-    # Explicitly delete rocSHMEM-backed tensors before finalization
-    # without explicit cleanup, rocshmem barrier_all collective operation
-    # is called during python shutdown when some ranks may already have exited,
-    # which may cause segfaults.
+    dist_gemm_rs_op.ctx.close()
     del dist_gemm_rs_op
     finalize_distributed()

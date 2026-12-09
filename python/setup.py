@@ -248,8 +248,14 @@ def build_shmem():
         if backend in ("", "mori_shmem"):
             subprocess.check_call(["bash", os.path.join(base, "scripts", "build_mori_shmem.sh")])
         if backend in ("", "rocshmem"):
-            subprocess.check_call(
-                ["bash", os.path.join(base, "shmem", "rocshmem_bind", "build.sh"), "--arch", "gfx942"])
+            rocshmem_build = os.path.join(base, "shmem", "rocshmem_bind", "build.sh")
+            # rocSHMEM comes from the installed ROCm SDK; without an explicit backend, a
+            # ROCm install that lacks it must still be able to build the MORI path.
+            if backend == "" and subprocess.call(["bash", rocshmem_build, "--check-sdk"]) != 0:
+                print("-- Installed ROCm has no rocSHMEM SDK: not building rocshmem4py "
+                      "(set TRITON_DIST_SHMEM_BACKEND=rocshmem to make this an error)")
+            else:
+                subprocess.check_call(["bash", rocshmem_build])
     if _is_maca_platform():
         subprocess.check_call(["bash", os.path.join(base, "shmem", "mxshmem_bind", "build.sh")])
 
@@ -487,7 +493,7 @@ setup(
     zip_safe=False,
     keywords=["Compiler", "Deep Learning", "Overlapping", "Distributed"],
     url="https://github.com/ByteDance-Seed/Triton-distributed",
-    python_requires=">=3.9,<3.14",
+    python_requires=">=3.9,<3.15",
     extras_require={
         "build": ["cmake>=3.20,<4.0", "lit", "ninja", "pybind11"],
         "tests": [

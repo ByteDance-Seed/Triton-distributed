@@ -37,7 +37,7 @@ from triton_dist.language.extra.language_extra import st
 from hip import hip
 from triton_dist.utils import HIP_CHECK
 from typing import Optional, List
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor_list_intra_node, free_tensor
 from triton_dist.kernels.amd.common_ops import barrier_all_ipc_kernel_v2, barrier_on_this_grid
 
 
@@ -878,6 +878,7 @@ class AllGatherGEMMTensorParallelContext:
     one: torch.Tensor
     comm_bufs: List[torch.Tensor]
     comm_buf_ptr: torch.Tensor
+    tp_group: torch.distributed.ProcessGroup
     ag_streams: List[torch.cuda.streams.Stream] = None
     M_PER_CHUNK: int = 1024
     use_copy_kernel: bool = False
@@ -889,6 +890,7 @@ class AllGatherGEMMTensorParallelContext:
     sync_grid_buf: torch.Tensor = dataclasses.field(init=False)
 
     gemm_stream_torch: Optional[torch.cuda.streams.Stream] = None
+    _closed: bool = dataclasses.field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         M = self.workspace_tensors[0].shape[0]
@@ -904,6 +906,17 @@ class AllGatherGEMMTensorParallelContext:
             self.barrier_ptrs[i] = self.barrier_tensors[i].data_ptr()
 
         self.sync_grid_buf = torch.zeros((1, ), dtype=torch.uint32, device="cuda")
+
+    def close(self) -> None:
+        """Collectively release the rocSHMEM allocations owned by this rank."""
+        if self._closed:
+            return
+        torch.cuda.synchronize()
+        torch.distributed.barrier(self.tp_group)
+        free_tensor(self.workspace_tensors[self.rank])
+        free_tensor(self.barrier_tensors[self.rank])
+        free_tensor(self.comm_bufs[self.rank])
+        self._closed = True
 
 
 def create_ag_gemm_intra_node_context(max_M, N, K, input_dtype: torch.dtype, output_dtype: torch.dtype, rank, num_ranks,
@@ -929,13 +942,13 @@ def create_ag_gemm_intra_node_context(max_M, N, K, input_dtype: torch.dtype, out
     assert max_M % num_ranks == 0
     M_per_rank = max_M // num_ranks
     dtype = input_dtype
-    workspaces = pyrocshmem.rocshmem_create_tensor_list_intra_node([max_M, K], dtype)
+    workspaces = create_tensor_list_intra_node([max_M, K], dtype)
 
     chunks_per_rank = (M_per_rank + M_PER_CHUNK - 1) // M_PER_CHUNK
-    barriers = pyrocshmem.rocshmem_create_tensor_list_intra_node([num_ranks * chunks_per_rank], torch.int32)
+    barriers = create_tensor_list_intra_node([num_ranks * chunks_per_rank], torch.int32)
     barriers[rank].fill_(0)
 
-    comm_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([num_ranks], torch.int32)
+    comm_bufs = create_tensor_list_intra_node([num_ranks], torch.int32)
     comm_bufs[rank].fill_(0)
     comm_buf_ptr = torch.tensor([t.data_ptr() for t in comm_bufs], device=torch.cuda.current_device(),
                                 requires_grad=False)
@@ -961,6 +974,7 @@ def create_ag_gemm_intra_node_context(max_M, N, K, input_dtype: torch.dtype, out
         comm_bufs=comm_bufs,
         one=one,
         comm_buf_ptr=comm_buf_ptr,
+        tp_group=tp_group,
         ag_streams=_ag_streams,
         gemm_stream_torch=gemm_stream_torch if use_copy_kernel else None,
         M_PER_CHUNK=M_PER_CHUNK,

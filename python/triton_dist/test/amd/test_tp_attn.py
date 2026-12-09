@@ -256,4 +256,5 @@ if __name__ == "__main__":
         triton_dist_graph.reset()
         del torch_graph, triton_dist_graph, mempool
 
+    attn.finalize()
     finalize_distributed()

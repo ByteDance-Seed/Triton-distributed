@@ -33,6 +33,7 @@ import os
 import random
 import re
 import shutil
+import subprocess
 import sysconfig
 import time
 import warnings
@@ -128,7 +129,7 @@ elif is_hip():
     # Dynamically import SHMEM library based on backend selection
     _shmem_backend = get_shmem_backend()
     if _shmem_backend == 'rocshmem':
-        import pyrocshmem
+        import rocshmem4py
     elif _shmem_backend == 'mori_shmem':
         try:
             import mori.shmem as mori_shmem
@@ -187,7 +188,7 @@ def init_rocshmem_by_torch_process_group(pg: torch.distributed.ProcessGroup):
     assert _TRITON_DIST_WORLD is None, "TRITON_DIST_WORLD has already been initialized"
     _TRITON_DIST_WORLD = pg
 
-    pyrocshmem.init_rocshmem_by_uniqueid(pg)
+    rocshmem4py.init_rocshmem_by_uniqueid(pg)
 
 
 def init_mori_by_torch_process_group(pg: torch.distributed.ProcessGroup):
@@ -284,7 +285,7 @@ def finalize_distributed():
     elif is_hip():
         backend = get_shmem_backend()
         if backend == 'rocshmem':
-            pyrocshmem.rocshmem_finalize()
+            rocshmem4py.rocshmem_finalize()
         elif backend == 'mori_shmem':
             mori_shmem.shmem_finalize()
     torch.distributed.destroy_process_group()
@@ -308,7 +309,7 @@ def nvshmem_barrier_all_on_stream(stream: torch.cuda.Stream | None = None):
 
 def rocshmem_barrier_all_on_stream(stream: torch.cuda.Stream | None = None):
     stream = stream or torch.cuda.current_stream()
-    pyrocshmem.rocshmem_barrier_all_on_stream(stream.cuda_stream)
+    rocshmem4py.rocshmem_barrier_all_on_stream(stream.cuda_stream)
 
 
 # mori_shmem symmetric-tensor helpers used by the AMD fused-MoE path
@@ -627,22 +628,93 @@ def get_nvshmem_hash():
     return nvshmem_hash
 
 
-def get_rocshmem_home():
-    return os.getenv("ROCSHMEM_HOME",
-                     Path(__file__).parent.parent.parent / "shmem" / "rocshmem_bind" / "rocshmem_build" / "install")
+@functools.lru_cache(maxsize=None)
+def get_rocm_root() -> Path:
+    """Return the ROCm development prefix used for installed artifacts."""
+    for variable in ("ROCM_PATH", "ROCM_HOME"):
+        if value := os.getenv(variable, "").strip():
+            return Path(value).expanduser().resolve()
+
+    if rocm_sdk := shutil.which("rocm-sdk"):
+        try:
+            root = subprocess.check_output([rocm_sdk, "path", "--root"], text=True).strip()
+            if root:
+                return Path(root).resolve()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+
+    if hipconfig := shutil.which("hipconfig"):
+        try:
+            root = subprocess.check_output([hipconfig, "-p"], text=True).strip()
+            if root:
+                return Path(root).resolve()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+
+    return Path("/opt/rocm")
+
+
+def _strip_arch_features(arch: str) -> str:
+    """Normalize a GCN architecture such as gfx942:sramecc+:xnack-."""
+    return arch.split(":", maxsplit=1)[0]
+
+
+def get_hip_arch(device: int | torch.device | None = None) -> str:
+    """Return the base GCN architecture name for a PyTorch HIP device."""
+    if device is None:
+        device = torch.cuda.current_device()
+    if isinstance(device, torch.device):
+        device = device.index if device.index is not None else torch.cuda.current_device()
+
+    properties = torch.cuda.get_device_properties(device)
+    arch = getattr(properties, "gcnArchName", "")
+    if not arch:
+        raise RuntimeError(f"PyTorch did not report gcnArchName for HIP device {device}")
+    return _strip_arch_features(arch)
+
+
+@functools.lru_cache(maxsize=None)
+def get_rocshmem_installed_bitcode_path(arch: str, rocm_root: str | Path | None = None) -> Path:
+    """Resolve the installed rocSHMEM device bitcode for ``arch``."""
+    arch = _strip_arch_features(arch)
+    root = Path(rocm_root).expanduser().resolve() if rocm_root is not None else get_rocm_root()
+    candidates = (
+        root / "lib" / f"librocshmem_device_{arch}.bc",
+        root / "lib" / "rocshmem" / "device" / f"librocshmem_device_{arch}.bc",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+
+    locations = ", ".join(str(candidate) for candidate in candidates)
+    raise FileNotFoundError(f"installed rocSHMEM device bitcode for {arch!r} was not found; checked: {locations}. "
+                            "Install the matching ROCm development package (run 'rocm-sdk init' for wheel-based ROCm), "
+                            "or set ROCSHMEM_DEVICE_BC_PATH to an explicit debug override.")
 
 
 @functools.lru_cache
 def get_rocshmem_version():
+    header = get_rocm_root() / "include" / "rocshmem" / "rocshmem_config.h"
+    pattern = re.compile(r'^#define\s+ROCSHMEM_VERSION\s+"([^"]+)"')
+    try:
+        with header.open() as stream:
+            for line in stream:
+                if match := pattern.match(line):
+                    return match.group(1)
+    except OSError:
+        pass
     return "unknown"
 
 
-def _get_rocshmem_libdevice():
-    if os.getenv("ROCSHMEM_HOME") is not None:
-        rocshmem_lib_dir = Path(os.getenv("ROCSHMEM_HOME")) / "lib"
-    else:
-        rocshmem_lib_dir = Path(triton_dist.__path__[0]) / "tools" / "compile"
-    return rocshmem_lib_dir / "librocshmem_device.bc"
+def _get_rocshmem_libdevice(arch: str | None = None, rocm_root: str | Path | None = None) -> Path:
+    """Resolve rocSHMEM bitcode with no bundled or locally built fallback."""
+    if override := os.getenv("ROCSHMEM_DEVICE_BC_PATH", "").strip():
+        path = Path(override).expanduser().resolve()
+        if path.is_file():
+            return path
+        raise FileNotFoundError(f"ROCSHMEM_DEVICE_BC_PATH points to a missing file: {path}")
+
+    return get_rocshmem_installed_bitcode_path(arch or get_hip_arch(), rocm_root=rocm_root)
 
 
 def get_rocshmem_hash():

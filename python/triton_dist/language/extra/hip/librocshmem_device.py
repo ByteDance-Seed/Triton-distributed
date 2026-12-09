@@ -44,23 +44,6 @@ ROCSHMEM_CMP_LE = 5
 ROCSHMEM_SIGNAL_SET = 0
 ROCSHMEM_SIGNAL_ADD = 1
 
-
-@core.extern
-def set_rocshmem_ctx(ctx, _semantic=None):
-    return extern_call(
-        "librocshmem_device",
-        "",
-        [
-            tl.cast(ctx, tl.pointer_type(tl.void), _semantic=_semantic),
-        ],
-        {
-            (tl.pointer_type(tl.void), ): ("rocshmem_set_ctx", ()),
-        },
-        is_pure=False,
-        _semantic=_semantic,
-    )
-
-
 void_ptr = core.pointer_type(core.void)
 
 
@@ -70,7 +53,7 @@ def my_pe(_semantic=None):
         "librocshmem_device",
         "",
         [],
-        {(): ("rocshmem_my_pe_wrapper", (tl.int32))},
+        {(): ("rocshmem_my_pe", (tl.int32))},
         is_pure=False,
         _semantic=_semantic,
     )
@@ -82,7 +65,7 @@ def n_pes(_semantic=None):
         "librocshmem_device",
         "",
         [],
-        {(): ("rocshmem_n_pes_wrapper", (tl.int32))},
+        {(): ("rocshmem_n_pes", (tl.int32))},
         is_pure=True,
         _semantic=_semantic,
     )
@@ -99,7 +82,7 @@ def int_p(dest, value, pe, _semantic=None):
             tl.cast(pe, tl.int32, _semantic=_semantic),
         ],
         {
-            (tl.pointer_type(tl.void), tl.int32, tl.int32): ("rocshmem_int_p_wrapper", ()),
+            (tl.pointer_type(tl.void), tl.int32, tl.int32): ("rocshmem_int_p", ()),
         },
         is_pure=False,
         _semantic=_semantic,
@@ -118,7 +101,7 @@ def remote_ptr(local_ptr, pe, _semantic=None):
             ],
             {
                 (tl.pointer_type(tl.void), tl.int32): (
-                    "rocshmem_ptr_wrapper",
+                    "rocshmem_ptr",
                     tl.pointer_type(tl.void),
                 ),
             },
@@ -144,7 +127,7 @@ def _getmem_impl(dest, source, nbytes, pe, SCOPE_SUFFIX: core.constexpr, NBI: co
         ],
         {
             (tl.pointer_type(tl.void), tl.pointer_type(tl.void), tl.uint64, tl.int32): (
-                f"rocshmem_getmem{NBI.value}{SCOPE_SUFFIX.value}_wrapper",
+                f"rocshmem_getmem{NBI.value}{SCOPE_SUFFIX.value}",
                 (),
             ),
         },
@@ -197,7 +180,7 @@ def _putmem_impl(dest, source, nbytes, pe, SCOPE_SUFFIX: core.constexpr, NBI: co
         ],
         {
             (tl.pointer_type(tl.void), tl.pointer_type(tl.void), tl.uint64, tl.int32): (
-                f"rocshmem_putmem{NBI.value}{SCOPE_SUFFIX.value}_wrapper",
+                f"rocshmem_putmem{NBI.value}{SCOPE_SUFFIX.value}",
                 (),
             ),
         },
@@ -256,7 +239,7 @@ def _putmem_signal_impl(dest, source, nbytes, sig_addr, signal, sig_op, pe, SCOP
         {
             (tl.pointer_type(tl.void), tl.pointer_type(tl.void), tl.uint64, tl.pointer_type(tl.int64), tl.uint64, tl.int32, tl.int32):
             (
-                f"rocshmem_putmem_signal{NBI.value}{SCOPE_SUFFIX.value}_wrapper",
+                f"rocshmem_putmem_signal{NBI.value}{SCOPE_SUFFIX.value}",
                 (),
             ),
         },
@@ -375,7 +358,7 @@ def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
         ],  # no cast
         {
             (pi_u64_t, tl.int32, tl.uint64): (
-                "rocshmem_ulong_wait_until_wrapper",
+                "rocshmem_ulong_wait_until",
                 (),
             ),
         },
@@ -386,21 +369,20 @@ def signal_wait_until(sig_addr, cmp_, cmp_val, _semantic=None):
 
 @core.extern
 def ulong_put_signal(dest, source, nelems, sig_addr, signal, sig_op, pe, _semantic=None):
-    return extern_call(
-        "librocshmem_device", "", [
-            tl.cast(dest, pi_u64_t, _semantic=_semantic),
-            tl.cast(source, pi_u64_t, _semantic=_semantic),
-            tl.cast(nelems, tl.uint64, _semantic=_semantic),
-            tl.cast(sig_addr, pi_u64_t, _semantic=_semantic),
-            tl.cast(signal, tl.uint64, _semantic=_semantic),
-            tl.cast(sig_op, tl.int32, _semantic=_semantic),
-            tl.cast(pe, tl.int32, _semantic=_semantic),
-        ], {
-            (pi_u64_t, pi_u64_t, tl.uint64, pi_u64_t, tl.uint64, tl.int32, tl.int32): (
-                "rocshmem_ulong_put_signal_wrapper",
-                (),
-            ),
-        }, is_pure=False, _semantic=_semantic)
+    return extern_call("librocshmem_device", "", [
+        tl.cast(dest, pi_u64_t, _semantic=_semantic),
+        tl.cast(source, pi_u64_t, _semantic=_semantic),
+        tl.cast(nelems, tl.uint64, _semantic=_semantic),
+        tl.cast(sig_addr, pi_u64_t, _semantic=_semantic),
+        tl.cast(signal, tl.uint64, _semantic=_semantic),
+        tl.cast(sig_op, tl.int32, _semantic=_semantic),
+        tl.cast(pe, tl.int32, _semantic=_semantic),
+    ], {
+        (pi_u64_t, pi_u64_t, tl.uint64, pi_u64_t, tl.uint64, tl.int32, tl.int32): (
+            "rocshmem_ulong_put_signal",
+            (),
+        ),
+    }, is_pure=False, _semantic=_semantic)
 
 
 @core.extern
@@ -410,7 +392,7 @@ def _barrier_all_impl(SCOPE_SUFFIX: core.constexpr, _semantic=None):
         "",
         [],
         {
-            (): (f"rocshmem_barrier_all{SCOPE_SUFFIX.value}_wrapper", ()),
+            (): (f"rocshmem_barrier_all{SCOPE_SUFFIX.value}", ()),
         },
         is_pure=False,
         _semantic=_semantic,
@@ -439,7 +421,7 @@ def fence(_semantic=None):
         "",
         [],
         {
-            (): ("rocshmem_fence_wrapper", ()),
+            (): ("rocshmem_fence", ()),
         },
         is_pure=False,
         _semantic=_semantic,
