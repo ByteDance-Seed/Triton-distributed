@@ -35,7 +35,7 @@ import triton
 from triton.runtime.errors import PTXASError
 from triton.runtime.jit import JITFunction, KernelInterface
 from triton import knobs
-from triton_dist.utils import is_ascend, is_cuda, is_hip, is_maca, HIP_CHECK
+from triton_dist.utils import is_ascend, is_cuda, is_hip, is_maca
 
 T = TypeVar("T")
 
@@ -128,47 +128,34 @@ def shmem_kernel_module_init_hook(*args, **kwargs) -> None:
             pynvshmem.cumodule_init(kernel.module)
     elif is_hip():
         import torch
-        from hip import hip
-        from triton_dist.utils import get_shmem_backend
+        from triton_dist.utils import get_shmem_backend, is_shmem_initialized
+
+        backend = get_shmem_backend()
+        llir = kernel.asm.get('llir', '')
+        if backend == 'rocshmem':
+            # The device bitcode keeps this module global alive whenever a
+            # rocSHMEM device API is actually linked. Matching the global avoids
+            # false positives from kernel names and debug paths containing
+            # "rocshmem".
+            has_shmem = "@ROCSHMEM_CTX_DEFAULT" in llir
+        else:
+            has_shmem = backend in llir
+
+        if not (has_shmem and is_shmem_initialized()):
+            return
 
         kernel._init_handles()
         kernel_module = kernel.module
-        backend = get_shmem_backend()
 
         if backend == 'rocshmem':
-            import pyrocshmem
-            res = hip.hipModuleGetGlobal(kernel_module, b"ROCSHMEM_CTX_DEFAULT")
-            # dptr, bytes = res[1], res[2]
-            if res[0] == hip.hipError_t.hipSuccess:
-                """
-                    typedef struct rocshmem_ctx{
-                        void *ctx_opaque;
-                        void *team_opaque;
-                    } rocshmem_ctx_t;
-                    pyrocshmem.rocshmem_get_device_ctx only return the `ctx_opaque`.
-                    `ROCSHMEM_CTX_DEFAULT` is a `rocshmem_ctx_t` struct, but only the `ctx_opaque` field needs to be updated on the device side.
-                    (equal to `libshmem_device.set_rocshmem_ctx(ctx)` in the kernel)
-                """
-                ctx_opaque_bytes = 8  # assuming 64-bit pointer
-                # get the host address of the `ctx_opaque` pointer.
-                ctx = pyrocshmem.rocshmem_get_device_ctx()
-                ctx_tensor = torch.tensor([ctx], dtype=torch.int64)
-                # update the device `ROCSHMEM_CTX_DEFAULT` struct's `ctx_opaque` field in the kernel module.
-                cp_res = hip.hipMemcpy(res[1], ctx_tensor.data_ptr(), ctx_opaque_bytes,
-                                       hip.hipMemcpyKind.hipMemcpyHostToDevice)
-                HIP_CHECK(cp_res)
-            else:
-                hip.hipGetLastError()  # Discard the last error
+            import rocshmem4py
+            stream = torch.cuda.current_stream(device).cuda_stream
+            result = rocshmem4py.rocshmem_hipmodule_init(kernel_module, stream)
+            if result != 0:
+                raise RuntimeError(f"rocshmem_hipmodule_init failed with rocSHMEM error {result}")
         elif backend == 'mori_shmem':
-            # Initialize mori_shmem device symbols in this kernel module -- but only
-            # once SHMEM is actually up (a distributed run). Single-GPU kernels that
-            # use no shmem must skip this: calling shmem_module_init before mori is
-            # initialized aborts in mori's CheckStatusValid(). Mirrors the CUDA
-            # (is_shmem_initialized) and rocshmem (module-has-ctx) guards above.
-            from triton_dist.utils import is_shmem_initialized
-            if "mori_shmem" in kernel.asm.get('llir', '') and is_shmem_initialized():
-                import mori.shmem as mori_shmem
-                mori_shmem.shmem_module_init(kernel_module)
+            import mori.shmem as mori_shmem
+            mori_shmem.shmem_module_init(kernel_module)
     elif is_maca():
         if "mxshmem" in kernel.asm['ttir']:
             import triton.pymxshmem as pymxshmem
@@ -179,7 +166,7 @@ def shmem_kernel_module_init_hook(*args, **kwargs) -> None:
     # Unknown backend: nothing to initialise -- do not break compilation.
 
 
-def get_shmem_extern_lib() -> Dict[str, str]:
+def get_shmem_extern_lib(device=None) -> Dict[str, str]:
     if is_cuda():
         from triton_dist.nv_utils import NVSHMEMHelper
         use_wrapper = os.getenv("TRITON_DIST_SHMEM_WRAPPER") in ["1", "True", "true"]
@@ -196,13 +183,13 @@ def get_shmem_extern_lib() -> Dict[str, str]:
 
     elif is_hip():
         import triton_dist
-        from .utils import get_shmem_backend, _get_rocshmem_libdevice, _get_mori_shmem_libdevice
+        from .utils import get_hip_arch, get_shmem_backend, _get_rocshmem_libdevice, _get_mori_shmem_libdevice
 
         libdevice_extra_lib = Path(triton_dist.__path__[0]) / "tools" / "compile" / "libdevice_extra.ll"
         backend = get_shmem_backend()
 
         if backend == 'rocshmem':
-            rocshmem_lib = _get_rocshmem_libdevice()
+            rocshmem_lib = _get_rocshmem_libdevice(arch=get_hip_arch(device))
             # func name need to contain the lib name
             extern_libs = {"rocshmem": str(rocshmem_lib), "extra": str(libdevice_extra_lib)}
         elif backend == 'mori_shmem':
@@ -227,12 +214,31 @@ def get_shmem_extern_lib() -> Dict[str, str]:
         raise NotImplementedError("Unsupported device type to get shmem bitcode lib path.")
 
 
+def _device_from_args(*args, **kwargs):
+    """Infer the launch device from the first tensor argument."""
+    import torch
+
+    for value in (*args, *kwargs.values()):
+        device = getattr(value, "device", None)
+        if isinstance(device, torch.device) and device.type in ("cuda", "hip"):
+            return device
+    return torch.cuda.current_device()
+
+
+def _device_index(device) -> int:
+    import torch
+
+    if isinstance(device, torch.device):
+        return device.index if device.index is not None else torch.cuda.current_device()
+    return int(device)
+
+
 class TritonDistJITFunction(KernelInterface[T]):
     __triton_builtin__ = True
 
     def __init__(self, fn: JITFunction[T]):
         self._triton_jit_fn = fn
-        self._extern_libs = get_shmem_extern_lib()
+        self._extern_libs = {} if is_hip() else get_shmem_extern_lib()
 
     def __getattribute__(self, name: str):
         if name in ["_triton_jit_fn", "_extern_libs", "run", "warmup"]:
@@ -246,7 +252,15 @@ class TritonDistJITFunction(KernelInterface[T]):
             setattr(self._triton_jit_fn, name, value)
 
     def run(self, *args, **kwargs):
-        kwargs.setdefault('extern_libs', self._extern_libs)
+        if is_hip():
+            device = _device_index(_device_from_args(*args, **kwargs))
+            extern_libs = self._extern_libs.get(device)
+            if extern_libs is None:
+                extern_libs = get_shmem_extern_lib(device=device)
+                self._extern_libs[device] = extern_libs
+            kwargs.setdefault('extern_libs', extern_libs)
+        else:
+            kwargs.setdefault('extern_libs', self._extern_libs)
 
         # Apply CGA cluster size from environment variable if not explicitly set
         cga_cluster_size = _parse_cga_cluster_size()

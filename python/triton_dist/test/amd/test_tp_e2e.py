@@ -156,8 +156,9 @@ if __name__ == "__main__":
         golden = golden.split(BSZ // WORLD_SIZE, dim=0)[RANK]
         check_allclose(logits.softmax(dim=-1), golden.softmax(dim=-1), atol=ATOL, rtol=RTOL)
 
+        model.finalize()
         finalize_distributed()
-        exit(0)
+        raise SystemExit(0)
 
     profile = args.profile
     # Efficiency Test
@@ -214,4 +215,5 @@ if __name__ == "__main__":
                    allowed_ranks=list(range(WORLD_SIZE)))
         del torch_graph, triton_dist_graph, mempool
 
+    model.finalize()
     finalize_distributed()

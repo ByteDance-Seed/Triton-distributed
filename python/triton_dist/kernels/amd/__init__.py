@@ -33,10 +33,10 @@ from .ep_a2a_intra_node import (
 )
 from .low_latency_all_to_all import create_all_to_all_context, fast_all_to_all, all_to_all_post_process
 
-# The AG-GEMM / GEMM-RS kernels are rocshmem-specific (they import ``pyrocshmem``
+# The AG-GEMM / GEMM-RS kernels are rocshmem-specific (they import ``rocshmem4py``
 # at module load). Import them lazily (PEP 562) so that merely importing this
 # package -- e.g. for a backend-agnostic kernel like ``common_ops`` (grid
-# barriers) -- does NOT drag in a hard ``pyrocshmem`` dependency. Accessing an
+# barriers) -- does NOT drag in a hard ``rocshmem4py`` dependency. Accessing an
 # AG-GEMM/GEMM-RS symbol still loads its module (and requires rocshmem), which is
 # the correct behaviour: those kernels are unusable without the rocshmem backend.
 _LAZY_SUBMODULES = {

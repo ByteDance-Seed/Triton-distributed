@@ -101,7 +101,11 @@ if command -v nvcc &> /dev/null; then
 elif command -v hipcc &> /dev/null; then
     echo "AMD ROCm compiler (hipcc) found. Proceeding with ROCm-specific installations."
     echo "Note: flashinfer does not currently support ROCm and will be skipped."
-    python3 -c "import flash_attn" >/dev/null 2>&1 || pip3 install flash-attn --no-build-isolation --no-deps
+    if [[ "${TRITON_DIST_INSTALL_FLASH_ATTN:-0}" == "1" ]]; then
+        python3 -c "import flash_attn" >/dev/null 2>&1 || pip3 install flash-attn --no-build-isolation --no-deps
+    else
+        echo "Skipping flash-attn; the enabled ROCm E2E tests do not import it."
+    fi
     echo "Finished installing ROCm-specific libraries."
 else
     echo "NVIDIA CUDA compiler (nvcc) and AMD ROCm compiler (hipcc) not found."
@@ -110,7 +114,10 @@ fi
 
 # --- Install common packages ---
 echo "Installing common packages: transformers and numpy..."
-pip install transformers==4.51.3 numpy==1.26.4 termcolor
+pip install transformers==4.51.3 \
+    'numpy==1.26.4; python_version < "3.13"' \
+    'numpy>=2.3,<3; python_version >= "3.13"' \
+    termcolor
 # deepspeed is not imported by triton_dist itself, but transformers==4.51.3
 # auto-probes and imports it while loading models (is_deepspeed_available()).
 # deepspeed 0.19.3 eagerly imports transformers.models.opt at package init,

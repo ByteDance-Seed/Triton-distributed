@@ -25,7 +25,7 @@
 import os
 import torch
 import torch.distributed
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor, free_tensor
 from triton_dist.utils import initialize_distributed, finalize_distributed, sleep_async
 from triton_dist.kernels.amd.common_ops import barrier_all_kernel, barrier_all_kernel_v2
 from triton_dist.profiler_utils import group_profile, perf_func
@@ -39,7 +39,7 @@ if __name__ == "__main__":
     profile = False
     dtype = torch.float16
 
-    comm = pyrocshmem.rocshmem_create_tensor((WORLD_SIZE, ), torch.int32)
+    comm = create_tensor((WORLD_SIZE, ), torch.int32)
     comm.fill_(0)
     torch.distributed.barrier(group=TP_GROUP)
     torch.cuda.synchronize()
@@ -71,9 +71,5 @@ if __name__ == "__main__":
     _, duration_ms = perf_func(fn, iters=10, warmup_iters=5)
     print(f"barrier_all v2 {duration_ms * 1000:0.2f} us/iter")
 
-    # Explicitly delete rocSHMEM-backed tensors before finalization
-    # without explicit cleanup, rocshmem barrier_all collective operation
-    # is called during python shutdown when some ranks may already have exited,
-    # which may cause segfaults.
-    del comm
+    free_tensor(comm)
     finalize_distributed()

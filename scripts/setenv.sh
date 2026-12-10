@@ -29,9 +29,7 @@ else
 fi
 
 
-OMPI_BUILD=${SCRIPT_DIR}/shmem/rocshmem_bind/ompi_build/install/ompi
-
-export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${NVSHMEM_HOME}/lib:${OMPI_BUILD}/lib
+export LD_LIBRARY_PATH="${NVSHMEM_HOME}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
 
 NVSHMEM_SRC_DIR=${NVSHMEM_SRC_DIR:-$HOME/.cache/nvshmem_src}
 if [ -d "${NVSHMEM_SRC_DIR}/build/src/lib" ]; then

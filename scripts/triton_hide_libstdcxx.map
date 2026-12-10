@@ -25,15 +25,19 @@
 # ---
 # Keep exporting everything Triton needs for plugins, but force libtriton's
 # libstdc++/libc++abi template instantiations to LOCAL binding so they can never
-# interpose the host's. A version script with only a `local:` section leaves all
-# other (Triton/MLIR/LLVM) symbols at their default (exported) binding.
+# interpose the host's. Give the remaining Triton/MLIR/LLVM exports a named
+# default version so a plugin linked against libtriton records versioned symbol
+# requirements. This prevents an earlier-loaded ROCm SDK libLLVM from satisfying
+# the plugin's LLVM references with a different ABI.
 #
 # NOTE: only member/free FUNCTION instantiations are localized. We deliberately
 # do NOT localize std:: typeinfo / vtable symbols (_ZTISt*, _ZTSSt*, _ZTVSt*):
 # those identify exception types across shared-library boundaries (RTTI is
 # matched by symbol address), and hiding them would break catching std
 # exceptions thrown across the libtriton boundary.
-{
+TRITON_DIST_3.7 {
+  global:
+    *;
   local:
     # std:: member/free functions (both the C++11 __cxx11 and the legacy COW
     # "Ss" manglings); excludes _ZTISt*/_ZTSSt*/_ZTVSt* (RTTI) by construction.

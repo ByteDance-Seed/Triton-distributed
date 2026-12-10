@@ -23,21 +23,21 @@
 #
 ################################################################################
 
-# This file mimics the C++ rocshmem test 3rdparty/rocshmem/examples/rocshmem_put_signal_test.cc in triton.
+# This file mirrors the rocSHMEM C++ put-signal example.
 import os
 import torch
 
 import triton_dist
 import triton.language as tl
-import pyrocshmem
-from triton_dist.language.extra.language_extra import __syncthreads, tid
+import rocshmem4py
+from triton_dist.rocshmem import create_tensor, free_tensor
+from triton_dist.language.extra.hip.language_extra import __syncthreads, tid
 from triton_dist.language.extra import libshmem_device
 from triton_dist.utils import finalize_distributed, initialize_distributed, NVSHMEM_SIGNAL_DTYPE
 
 
 @triton_dist.jit(do_not_specialize=["my_pe", "dst_pe"])
-def simple_put_signal_test(data, message, nelem, sig_addr, my_pe, dst_pe, ctx):
-    libshmem_device.set_rocshmem_ctx(ctx)
+def simple_put_signal_test(data, message, nelem, sig_addr, my_pe, dst_pe):
     pid = tl.program_id(0)
     thread_id = tid(0)
 
@@ -65,9 +65,9 @@ elems = 256
 
 dst_pe = (RANK + 1) % WORLD_SIZE
 
-message = pyrocshmem.rocshmem_create_tensor((elems, ), torch.uint64)
-data = pyrocshmem.rocshmem_create_tensor((elems, ), torch.uint64)
-sig_addr = pyrocshmem.rocshmem_create_tensor((1, ), NVSHMEM_SIGNAL_DTYPE)
+message = create_tensor((elems, ), torch.uint64)
+data = create_tensor((elems, ), torch.uint64)
+sig_addr = create_tensor((1, ), NVSHMEM_SIGNAL_DTYPE)
 
 for i in range(elems):
     message[i] = RANK
@@ -77,23 +77,20 @@ sig_addr.zero_()
 torch.cuda.synchronize()
 
 print(RANK, '->', dst_pe)
-ctx = pyrocshmem.rocshmem_get_device_ctx()
 
-simple_put_signal_test[(1, )](data, message, elems, sig_addr, RANK, dst_pe, ctx)
-pyrocshmem.rocshmem_barrier_all()
+simple_put_signal_test[(1, )](data, message, elems, sig_addr, RANK, dst_pe)
+rocshmem4py.rocshmem_barrier_all()
 torch.cuda.synchronize()
 
-passed = True
-for i in range(elems):
-    if data[i] != 0:
-        passed = False
+passed = torch.count_nonzero(data).item() == 0 and sig_addr.item() == 1
 
 print(data[0], sig_addr)
 print("Test pass: ", passed)
+assert passed, f"rank {RANK}: expected zero-filled data and signal value 1"
 
 torch.distributed.barrier()
 
-del message
-del data
-del sig_addr
+free_tensor(message)
+free_tensor(data)
+free_tensor(sig_addr)
 finalize_distributed()

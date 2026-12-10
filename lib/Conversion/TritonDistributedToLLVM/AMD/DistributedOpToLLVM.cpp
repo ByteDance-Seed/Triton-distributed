@@ -56,9 +56,11 @@ public:
 
   GenericOpToSHMEMDevice(const LLVMTypeConverter &converter,
                          const PatternBenefit &benefit, StringRef calleeName,
-                         StringRef libname = "", StringRef libpath = "")
+                         StringRef libname = "", StringRef libpath = "",
+                         bool dropOperands = false)
       : ConvertOpToLLVMPattern<DistOp>(converter, benefit),
-        calleeName(calleeName), libname(libname), libpath(libpath) {}
+        calleeName(calleeName), libname(libname), libpath(libpath),
+        dropOperands(dropOperands) {}
 
   LogicalResult
   matchAndRewrite(DistOp op, OpAdaptor adaptor,
@@ -68,7 +70,9 @@ public:
     if (op->getNumResults() > 1)
       return failure();
     LLVM::LLVMVoidType voidTy = void_ty(op->getContext());
-    auto newOperands = adaptor.getOperands();
+    SmallVector<Value> newOperands;
+    if (!dropOperands)
+      llvm::append_range(newOperands, adaptor.getOperands());
     Type retType =
         op->getNumResults() == 0
             ? voidTy
@@ -91,6 +95,7 @@ private:
   std::string calleeName;
   std::string libname;
   std::string libpath;
+  bool dropOperands;
 };
 
 class ExternCallConversion
@@ -193,9 +198,10 @@ void registerGenericOpToSHMEMDevice(RewritePatternSet &patterns,
                                     LLVMTypeConverter &typeConverter,
                                     PatternBenefit benefit,
                                     StringRef calleeName, StringRef libname,
-                                    StringRef libpath) {
-  patterns.add<GenericOpToSHMEMDevice<Args>...>(typeConverter, benefit,
-                                                calleeName, libname, libpath);
+                                    StringRef libpath,
+                                    bool dropOperands = false) {
+  patterns.add<GenericOpToSHMEMDevice<Args>...>(
+      typeConverter, benefit, calleeName, libname, libpath, dropOperands);
 }
 
 struct WaitOpConversion
@@ -341,20 +347,17 @@ void mlir::triton::AMD::populateDistributedOpToLLVMPatterns(
                                                            benefit);
   bool useMoriShmem = useMORISHMEMLibrary(SHMEMLibname);
 
-  std::string myPeWrapper =
-      useMoriShmem ? "mori_shmem_my_pe" : "rocshmem_my_pe_wrapper";
-  std::string nPesWrapper =
-      useMoriShmem ? "mori_shmem_n_pes" : "rocshmem_n_pes_wrapper";
-  std::string ptrWrapper =
-      useMoriShmem ? "mori_shmem_ptr" : "rocshmem_ptr_wrapper";
-
   registerGenericOpToSHMEMDevice<triton::distributed::GetRankOp>(
-      patterns, typeConverter, benefit, myPeWrapper, SHMEMLibname,
-      SHMEMLibpath);
+      patterns, typeConverter, benefit,
+      useMoriShmem ? "mori_shmem_my_pe" : "rocshmem_my_pe", SHMEMLibname,
+      SHMEMLibpath, /*dropOperands=*/!useMoriShmem);
   registerGenericOpToSHMEMDevice<triton::distributed::GetNumRanksOp>(
-      patterns, typeConverter, benefit, nPesWrapper, SHMEMLibname,
-      SHMEMLibpath);
+      patterns, typeConverter, benefit,
+      useMoriShmem ? "mori_shmem_n_pes" : "rocshmem_n_pes", SHMEMLibname,
+      SHMEMLibpath, /*dropOperands=*/!useMoriShmem);
   registerGenericOpToSHMEMDevice<triton::distributed::SymmAtOp>(
-      patterns, typeConverter, benefit, ptrWrapper, SHMEMLibname, SHMEMLibpath);
+      patterns, typeConverter, benefit,
+      useMoriShmem ? "mori_shmem_ptr" : "rocshmem_ptr", SHMEMLibname,
+      SHMEMLibpath);
   patterns.add<ExternCallConversion>(typeConverter, benefit);
 }

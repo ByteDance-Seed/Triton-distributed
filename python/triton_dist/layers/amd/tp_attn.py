@@ -209,6 +209,7 @@ class TP_Attn:
 
     def _init_ctx(self, max_M, ag_intranode_stream: torch.cuda.Stream,
                   ag_internode_stream: torch.cuda.Stream | None = None):
+        self.finalize()
         self.ag_ctx = create_ag_gemm_intra_node_context(max_M=max_M, N=self.ag_N_per_rank, K=self.K, rank=self.rank,
                                                         num_ranks=self.world_size, input_dtype=self.dtype,
                                                         output_dtype=self.dtype, tp_group=self.group,
@@ -223,6 +224,15 @@ class TP_Attn:
             fuse_scatter=True,
         )
         torch.cuda.synchronize()
+
+    def finalize(self):
+        """Collectively release initialized rocSHMEM contexts."""
+        if hasattr(self, "ag_ctx"):
+            self.ag_ctx.close()
+            del self.ag_ctx
+        if hasattr(self, "rs_ctx"):
+            self.rs_ctx.close()
+            del self.rs_ctx
 
     @torch.inference_mode()
     def apply_rotary_pos_emb(self, q: torch.Tensor, k: torch.Tensor, position_ids: torch.Tensor,

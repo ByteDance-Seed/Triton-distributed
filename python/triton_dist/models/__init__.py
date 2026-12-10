@@ -26,20 +26,36 @@
 from transformers import AutoTokenizer as HFTokenizer
 
 from .config import ModelConfig
-from .dense import DenseLLM
-from .qwen_moe import Qwen3MoE
+
+
+def _model_class(model_type):
+    if model_type == "dense":
+        from .dense import DenseLLM
+        return DenseLLM
+    if model_type == "qwen_moe":
+        from .qwen_moe import Qwen3MoE
+        return Qwen3MoE
+    raise ValueError(f"Unknown model type: {model_type}")
+
+
+def __getattr__(name):
+    if name == "DenseLLM":
+        return _model_class("dense")
+    if name == "Qwen3MoE":
+        return _model_class("qwen_moe")
+    raise AttributeError(name)
 
 
 class AutoLLM:
     model_mapping = {
-        "Qwen/Qwen3-0.6B": DenseLLM,
-        "Qwen/Qwen3-8B": DenseLLM,
-        "Qwen/Qwen3-14B": DenseLLM,
-        "Qwen/Qwen3-32B": DenseLLM,
-        "Qwen/Qwen3-30B-A3B": Qwen3MoE,
-        "Qwen/Qwen3-235B-A22B": Qwen3MoE,
-        "meta-llama/Meta-Llama-3-70B": DenseLLM,
-        "ByteDance-Seed/Seed-OSS-36B-Instruct": DenseLLM,
+        "Qwen/Qwen3-0.6B": "dense",
+        "Qwen/Qwen3-8B": "dense",
+        "Qwen/Qwen3-14B": "dense",
+        "Qwen/Qwen3-32B": "dense",
+        "Qwen/Qwen3-30B-A3B": "qwen_moe",
+        "Qwen/Qwen3-235B-A22B": "qwen_moe",
+        "meta-llama/Meta-Llama-3-70B": "dense",
+        "ByteDance-Seed/Seed-OSS-36B-Instruct": "dense",
     }
 
     @staticmethod
@@ -48,15 +64,15 @@ class AutoLLM:
 
         for standard_name in AutoLLM.model_mapping.keys():
             if model_name.endswith(standard_name):
-                return AutoLLM.model_mapping[standard_name](config, group)
+                return _model_class(AutoLLM.model_mapping[standard_name])(config, group)
 
         if model_name in AutoLLM.model_mapping:
-            return AutoLLM.model_mapping[model_name](config, group)
+            return _model_class(AutoLLM.model_mapping[model_name])(config, group)
         else:
             print(f"Model {model_name} not found in model mapping, "
                   f"Available models: {list(AutoLLM.model_mapping.keys())} "
                   f"Falling back to DenseLLM with default configuration.")
-            return DenseLLM(config, group)
+            return _model_class("dense")(config, group)
 
 
 class AutoTokenizer:

@@ -43,15 +43,6 @@ prof
 triton_aot_generated
 rank-*.log
 python/*.egg-info
-shmem/rocshmem_build
-shmem/rocshmem_bind/pyrocshmem/.eggs/*
-shmem/rocshmem_bind/runtime/*.o
-shmem/rocshmem_bind/rocshmem_build
-shmem/rocshmem_bind/ompi_build
-shmem/rocshmem_bind/pyrocshmem/build/
-shmem/rocshmem_bind/pyrocshmem/python/*.egg-info
-shmem/rocshmem_bind/pyrocshmem/dist
-shmem/rocshmem_bind/pyrocshmem/.eggs
 
 build
 python/triton_dist/_C/*.so
@@ -65,7 +56,6 @@ hf_configs*
 *.whl
 
 3rdparty/rocm-systems
-3rdparty/rocshmem
 
 # conflicts
 temp_conflicts

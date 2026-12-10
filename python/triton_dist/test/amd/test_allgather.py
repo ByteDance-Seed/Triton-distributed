@@ -34,7 +34,7 @@ from triton_dist.utils import (
 from triton_dist.profiler_utils import group_profile, perf_func
 from triton_dist.test.utils import assert_bitwise_equal
 import torch.distributed
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor, free_tensor
 import argparse
 
 
@@ -101,14 +101,14 @@ if __name__ == "__main__":
     err, = hip.hipSetDeviceFlags(hip.hipDeviceScheduleSpin)
     assert err == 0
 
-    group_barrier = pyrocshmem.rocshmem_create_tensor((TP_GROUP.size(), ), dtype=torch.int32)
+    group_barrier = create_tensor((TP_GROUP.size(), ), dtype=torch.int32)
     group_barrier.zero_()
 
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
     torch.cuda.set_device(local_rank)
     A = rand_tensor((nbytes_per_rank, ), device="cuda", dtype=torch.int8)
     A.fill_(TP_GROUP.rank())
-    A_full = pyrocshmem.rocshmem_create_tensor((N, ), dtype=torch.int8)
+    A_full = create_tensor((N, ), dtype=torch.int8)
     A_full_torch = torch.empty_like(A_full)
     grid_barrier = torch.zeros((1024, ), device="cuda", dtype=torch.int32)
 
@@ -137,7 +137,8 @@ if __name__ == "__main__":
     for name, fn_triton in triton_fns.items():
         torch.distributed.barrier(TP_GROUP)
         fn_triton()
-        assert_bitwise_equal(A_full.view(8, -1, args.N), A_full_torch.view(8, -1, args.N))
+        world_size = TP_GROUP.size()
+        assert_bitwise_equal(A_full.view(world_size, -1, args.N), A_full_torch.view(world_size, -1, args.N))
         torch.distributed.barrier(TP_GROUP)
         A_full.random_()
 
@@ -158,4 +159,6 @@ if __name__ == "__main__":
         bw_gpbs_fn = (nbytes_per_rank * (TP_GROUP.size() - 1) / 2**30 / duration_ms * 1e3)
         print(f" triton {duration_ms:0.3f} ms/iter {bw_gpbs_fn:0.1f} GB/s.")
 
+    free_tensor(A_full)
+    free_tensor(group_barrier)
     finalize_distributed()

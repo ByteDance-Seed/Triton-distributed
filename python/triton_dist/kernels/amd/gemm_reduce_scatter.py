@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 from typing import List
 
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor_list_intra_node, free_tensor
 import triton_dist
 import triton_dist.tune
 from triton_dist.kernels.amd.common_ops import barrier_all_on_stream
@@ -307,12 +307,17 @@ def matmul_fuse_scatter(A: torch.Tensor, B: torch.Tensor, scatter_bufs_ptr: torc
     return compiled
 
 
-def prune_fn_by_shared_memory(config, A: torch.Tensor, *args, **kwargs):
+def prune_fn_by_shared_memory(config, A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, rank: int,
+                              num_ranks: int, *args, **kwargs):
     itemsize = A.itemsize
     gemm_config: triton.Config = config["gemm_config"]
     BLOCK_SIZE_M = gemm_config.kwargs["BLOCK_SIZE_M"]
     BLOCK_SIZE_N = gemm_config.kwargs["BLOCK_SIZE_N"]
     BLOCK_SIZE_K = gemm_config.kwargs["BLOCK_SIZE_K"]
+    M_PER_COPY_CHUNK = gemm_config.kwargs["M_PER_COPY_CHUNK"]
+    M_per_rank = A.shape[0] // num_ranks
+    if M_per_rank % M_PER_COPY_CHUNK != 0:
+        return False
     num_stages = max(0, gemm_config.num_stages - 1)
     shared_mem_size = num_stages * (BLOCK_SIZE_M * BLOCK_SIZE_K * itemsize + BLOCK_SIZE_N * BLOCK_SIZE_K * itemsize)
     device = torch.cuda.current_device()
@@ -321,8 +326,8 @@ def prune_fn_by_shared_memory(config, A: torch.Tensor, *args, **kwargs):
     return True
 
 
-def key_fn(A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, *args, **kwargs):
-    return triton_dist.tune.to_hashable(A), triton_dist.tune.to_hashable(B), output_dtype
+def key_fn(A: torch.Tensor, B: torch.Tensor, output_dtype: torch.dtype, rank: int, num_ranks: int, *args, **kwargs):
+    return triton_dist.tune.to_hashable(A), triton_dist.tune.to_hashable(B), output_dtype, num_ranks
 
 
 DEFAULT_GEMM_CONFIG = get_hip_autotune_config()[0]
@@ -386,6 +391,18 @@ class GEMMReduceScatterTensorParallelContext:
     sync_bufs: List[torch.Tensor]
     output_dtype: torch.dtype
     fuse_scatter: bool
+    tp_group: torch.distributed.ProcessGroup
+    _closed: bool = dataclasses.field(default=False, init=False, repr=False)
+
+    def close(self) -> None:
+        """Collectively release the rocSHMEM allocations owned by this rank."""
+        if self._closed:
+            return
+        torch.cuda.synchronize()
+        torch.distributed.barrier(self.tp_group)
+        free_tensor(self.sync_bufs[self.rank])
+        free_tensor(self.scatter_bufs[self.rank])
+        self._closed = True
 
 
 def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, tp_group: torch.distributed.ProcessGroup,
@@ -406,12 +423,12 @@ def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, t
     if not fuse_scatter:
         raise NotImplementedError()
 
-    sync_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([num_ranks], torch.int32)
+    sync_bufs = create_tensor_list_intra_node([num_ranks], torch.int32)
     sync_bufs[rank].fill_(0)
     sync_bufs_ptr = torch.tensor([t.data_ptr() for t in sync_bufs], device=torch.cuda.current_device(),
                                  requires_grad=False)
 
-    scatter_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([max_M, N], output_dtype)
+    scatter_bufs = create_tensor_list_intra_node([max_M, N], output_dtype)
     scatter_bufs_ptr = torch.tensor([t.data_ptr() for t in scatter_bufs], device=torch.cuda.current_device(),
                                     requires_grad=False)
     torch.cuda.synchronize()
@@ -425,6 +442,7 @@ def create_gemm_rs_intra_node_context(max_M, N, output_dtype, rank, num_ranks, t
         sync_bufs=sync_bufs,
         output_dtype=output_dtype,
         fuse_scatter=fuse_scatter,
+        tp_group=tp_group,
     )
     return ret
 

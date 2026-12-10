@@ -30,7 +30,7 @@ import triton.language as tl
 import triton_dist
 import triton_dist.tune
 import triton_dist.language as dl
-import pyrocshmem
+from triton_dist.rocshmem import create_tensor_list_intra_node, free_tensor
 from triton_dist.language.extra.language_extra import st
 
 from triton.runtime.driver import driver
@@ -46,23 +46,35 @@ class GemmARContext:
     symm_gemm_out_buf: torch.Tensor
     tile_completed_buf: torch.Tensor
     ar_stream: torch.cuda.Stream
+    _closed: bool = dataclasses.field(default=False, init=False, repr=False)
 
     def get_gemm_out_buf(self, A: torch.Tensor, B: torch.Tensor):
         M, N = A.shape[0], B.shape[0]
         assert self.symm_gemm_out_buf.numel() >= M * N
         return self.symm_gemm_out_buf.reshape(-1)[:M * N].reshape(M, N)
 
+    def close(self, group: torch.distributed.ProcessGroup = None) -> None:
+        """Collectively release the rocSHMEM allocations owned by this rank."""
+        if self._closed:
+            return
+        torch.cuda.synchronize()
+        torch.distributed.barrier(group)
+        free_tensor(self.comm_bufs[self.rank])
+        free_tensor(self.symm_gemm_out_buf)
+        free_tensor(self.tile_completed_buf)
+        self._closed = True
 
-## TODO: get rid of rocshmem_create_tensor_list_intra_node
+
+## TODO: replace host peer-view lists with device-side symmetric pointer translation.
 def create_gemm_ar_context(ar_stream: torch.cuda.Stream, rank, world_size, max_M, N, dtype, MIN_BLOCK_SIZE_M=64,
                            MIN_BLOCK_SIZE_N=64):
-    comm_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([world_size], torch.int32)
+    comm_bufs = create_tensor_list_intra_node([world_size], torch.int32)
     comm_buf_ptr = torch.tensor([t.data_ptr() for t in comm_bufs], device=torch.cuda.current_device(),
                                 requires_grad=False)
     comm_bufs[rank].zero_()
-    gemm_out_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([max_M, N], dtype)
+    gemm_out_bufs = create_tensor_list_intra_node([max_M, N], dtype)
     num_tiles = triton.cdiv(max_M, MIN_BLOCK_SIZE_M) * triton.cdiv(N, MIN_BLOCK_SIZE_N)
-    tile_signal_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([num_tiles * world_size], torch.int32)
+    tile_signal_bufs = create_tensor_list_intra_node([num_tiles * world_size], torch.int32)
     tile_signal_bufs[rank].zero_()
     gemm_out_buf = gemm_out_bufs[rank]
     tile_completed_buf = tile_signal_bufs[rank]
@@ -70,24 +82,6 @@ def create_gemm_ar_context(ar_stream: torch.cuda.Stream, rank, world_size, max_M
     torch.distributed.barrier()
     return GemmARContext(rank=rank, num_ranks=world_size, comm_bufs=comm_bufs, comm_buf_ptr=comm_buf_ptr,
                          symm_gemm_out_buf=gemm_out_buf, tile_completed_buf=tile_completed_buf, ar_stream=ar_stream)
-
-
-@triton.jit(do_not_specialize=["rank"])
-def reset_signal_and_barrier_all_kernel(
-    rank,
-    num_ranks,
-    comm_buf_base_ptrs,
-    tile_signal_ptr,
-    num_tiles,
-):
-    sm_id = tl.program_id(axis=0)
-    num_sms = tl.num_programs(axis=0)
-
-    for i in range(sm_id, num_tiles, num_sms):
-        tl.store(tile_signal_ptr + i, 0)
-
-    if sm_id == 0:
-        barrier_all_ipc_kernel(rank, num_ranks, comm_buf_base_ptrs)
 
 
 @triton.jit
@@ -120,6 +114,7 @@ def kernel_persistent_gemm_notify_ar(
     BLOCK_SIZE_K: tl.constexpr,
     GROUP_SIZE_M: tl.constexpr,
     NUM_GEMM_SMS: tl.constexpr,
+    EVEN_K: tl.constexpr,
 ):
     rank = dl.rank()
     world_size = dl.num_ranks()
@@ -147,8 +142,13 @@ def kernel_persistent_gemm_notify_ar(
 
         accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
         for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
-            a = tl.load(a_ptrs)
-            b = tl.load(b_ptrs)
+            if EVEN_K:
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
+            else:
+                k_remaining = K - k * BLOCK_SIZE_K
+                a = tl.load(a_ptrs, mask=offs_k[None, :] < k_remaining, other=0.0)
+                b = tl.load(b_ptrs, mask=offs_k[:, None] < k_remaining, other=0.0)
             accumulator = tl.dot(a, b, accumulator)
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_ptrs += BLOCK_SIZE_K * stride_bk
@@ -332,13 +332,17 @@ def gemm_allreduce_op(ctx: GemmARContext, A: torch.Tensor, B: torch.Tensor, gemm
     GROUP_SIZE_M = gemm_config.kwargs["GROUP_SIZE_M"]
     kernel_persistent_gemm_notify_ar[(NUM_GEMM_SMS, )](A, B, symm_c, tile_signal, M, N, K, A.stride(0), A.stride(1),
                                                        B.stride(0), B.stride(1), symm_c.stride(0), symm_c.stride(1),
-                                                       NUM_GEMM_SMS=NUM_GEMM_SMS, **gemm_config.all_kwargs())
+                                                       NUM_GEMM_SMS=NUM_GEMM_SMS,
+                                                       EVEN_K=K % gemm_config.kwargs["BLOCK_SIZE_K"] == 0,
+                                                       **gemm_config.all_kwargs())
     with torch.cuda.stream(ar_stream):
         consumer_all_reduce(symm_c, tile_signal, BLOCK_SIZE_M=BLOCK_SIZE_M, BLOCK_SIZE_N=BLOCK_SIZE_N,
                             GROUP_SIZE_M=GROUP_SIZE_M, NUM_COMM_SMS=NUM_COMM_SMS)
     current_stream.wait_stream(ar_stream)
-    reset_signal_and_barrier_all_kernel[(num_sms, )](ctx.rank, ctx.num_ranks, ctx.comm_buf_ptr, tile_signal,
-                                                     tile_signal.shape[0], num_warps=16)
+    # Peers signal into tile_signal as soon as they leave the barrier, so the
+    # reset must be complete on this rank before it enters the barrier.
+    tile_signal.zero_()
+    barrier_all_ipc_kernel[(1, )](ctx.rank, ctx.num_ranks, ctx.comm_buf_ptr)
     return symm_c
 
 

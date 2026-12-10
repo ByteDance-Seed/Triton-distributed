@@ -2,21 +2,28 @@
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SCRIPT_DIR=$(realpath ${SCRIPT_DIR})
 DISTRIBUTED_DIR=$(dirname -- "$SCRIPT_DIR")
-TRITON_ROCSHMEM_DIR=${SCRIPT_DIR}/../shmem/rocshmem_bind/python
-PYROCSHMEM_DIR=${SCRIPT_DIR}/../shmem/rocshmem_bind/pyrocshmem
-ROCSHMEM_ROOT=${SCRIPT_DIR}/../shmem/rocshmem_bind/rocshmem_build/install
 MPI_ROOT="${OMPI_INSTALL_DIR:-/opt/ompi_build}/install/ompi"
 
-# Only add rocshmem and MPI to LD_LIBRARY_PATH if not using mori_shmem backend
-if [ "${TRITON_DIST_SHMEM_BACKEND}" != "mori_shmem" ]; then
-    export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:${ROCSHMEM_ROOT}/lib:${MPI_ROOT}/lib
+if [ -n "${ROCM_PATH:-}" ]; then
+    ROCM_ROOT=${ROCM_PATH}
+elif command -v rocm-sdk >/dev/null 2>&1; then
+    ROCM_ROOT=$(rocm-sdk path --root)
+elif command -v hipconfig >/dev/null 2>&1; then
+    ROCM_ROOT=$(hipconfig -p)
+else
+    ROCM_ROOT=/opt/rocm
+fi
+export ROCM_PATH=${ROCM_ROOT}
+export LD_LIBRARY_PATH="${ROCM_ROOT}/lib${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+if [ -d "${MPI_ROOT}/lib" ]; then
+    export LD_LIBRARY_PATH="${MPI_ROOT}/lib:${LD_LIBRARY_PATH}"
 fi
 
 case ":${PYTHONPATH}:" in
-    *:"${DISTRIBUTED_DIR}/python:${PYROCSHMEM_DIR}/build:${TRITON_ROCSHMEM_DIR}":*)
+    *:"${DISTRIBUTED_DIR}/python":*)
         ;;
     *)
-        export PYTHONPATH="${PYTHONPATH}:${DISTRIBUTED_DIR}/python:${PYROCSHMEM_DIR}/build:${TRITON_ROCSHMEM_DIR}"
+        export PYTHONPATH="${PYTHONPATH:+${PYTHONPATH}:}${DISTRIBUTED_DIR}/python"
         ;;
 esac
 
@@ -36,12 +43,11 @@ if [ -z "${TRITON_PLUGIN_PATHS}" ]; then
 fi
 
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-triton_cache}
-export ROCSHMEM_HOME=${ROCSHMEM_ROOT}
 export ROCSHMEM_BACKEND=${ROCSHMEM_BACKEND:=IPC}
 export ROCSHMEM_GDA_PROVIDER=${ROCSHMEM_GDA_PROVIDER:=mlx5} # Only used with backend GDA
 
 ## AMD env vars
-export TRITON_HIP_USE_BLOCK_PINGPONG=1 # for gemm perf
+export TRITON_HIP_USE_BLOCK_PINGPONG=${TRITON_HIP_USE_BLOCK_PINGPONG:-1} # for gemm perf; allow correctness/debug override
 export GPU_STREAMOPS_CP_WAIT=1
 export DEBUG_CLR_KERNARG_HDP_FLUSH_WA=1
 # export AMD_LOG_LEVEL=5 # for debug

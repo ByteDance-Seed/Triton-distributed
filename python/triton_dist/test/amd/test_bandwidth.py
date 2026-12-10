@@ -83,8 +83,9 @@ import triton
 import triton.language as tl
 from hip import hip
 from triton_dist.utils import HIP_CHECK
-import pyrocshmem
-from triton_dist.utils import group_profile, perf_func
+import rocshmem4py
+from triton_dist.rocshmem import create_tensor_list_intra_node, free_tensor
+from triton_dist.profiler_utils import group_profile, perf_func
 
 
 @triton.jit
@@ -476,7 +477,7 @@ def run_ag_single_test(M, K, dtype, RANK, WORLD_SIZE, TP_GROUP, comm_buf_ptr, ar
     """Run bandwidth benchmark for a single tensor size"""
     torch.manual_seed(42 + RANK)
     local_tensor = torch.randn(M, K, dtype=dtype, device=torch.cuda.current_device())
-    workspace_tensors = pyrocshmem.rocshmem_create_tensor_list_intra_node([M * WORLD_SIZE, K], dtype)
+    workspace_tensors = create_tensor_list_intra_node([M * WORLD_SIZE, K], dtype)
     num_streams = min(WORLD_SIZE, args.num_streams)
     multi_streams = [torch.cuda.Stream(priority=-1) for _ in range(num_streams)]
 
@@ -504,6 +505,10 @@ def run_ag_single_test(M, K, dtype, RANK, WORLD_SIZE, TP_GROUP, comm_buf_ptr, ar
             print(f"  Correctness check - CP Engine: {'✓' if cp_correct else '✗'}, "
                   f"Copy Kernel: {'✓' if copy_correct else '✗'}")
 
+    torch.cuda.synchronize()
+    torch.distributed.barrier(TP_GROUP)
+    free_tensor(workspace_tensors[RANK])
+
     return {
         'size_mb': tensor_size_mb, 'shape': (M, K), 'cp_bandwidth': cp_bandwidth, 'copy_bandwidth': copy_bandwidth,
         'torch_bandwidth': torch_bandwidth, 'cp_time': cp_time, 'copy_time': copy_time, 'torch_time': torch_time,
@@ -519,7 +524,7 @@ def run_p2p_single_test(M, K, dtype, RANK, WORLD_SIZE, TP_GROUP, args):
     # Setup local data and shared memory workspace for remote writes
     torch.manual_seed(42 + RANK)
     local_tensor = torch.randn(M, K, dtype=dtype, device=torch.cuda.current_device())
-    workspace_tensors = pyrocshmem.rocshmem_create_tensor_list_intra_node([M * WORLD_SIZE, K], dtype)
+    workspace_tensors = create_tensor_list_intra_node([M * WORLD_SIZE, K], dtype)
 
     tensor_size_mb = local_tensor.numel() * local_tensor.element_size() / (1024**2)
     if RANK == 0:
@@ -574,7 +579,7 @@ def run_p2p_single_test(M, K, dtype, RANK, WORLD_SIZE, TP_GROUP, args):
 
         def print_bw_matrix(title, matrix):
             print(f"\n{title} (GB/s):")
-            label = "Src\Dst"
+            label = "Src\\Dst"
             header = f"{label:<9}|"
             for i in range(WORLD_SIZE):
                 header += f" {i:^5} |"
@@ -594,6 +599,10 @@ def run_p2p_single_test(M, K, dtype, RANK, WORLD_SIZE, TP_GROUP, args):
         print_bw_matrix("CP Engine P2P Bandwidth Matrix", all_cp_bandwidths.cpu())
         print_bw_matrix("Copy Kernel P2P Bandwidth Matrix", all_copy_bandwidths.cpu())
 
+    torch.cuda.synchronize()
+    torch.distributed.barrier(TP_GROUP)
+    free_tensor(workspace_tensors[RANK])
+
 
 def main():
     args = parse_args()
@@ -609,9 +618,9 @@ def main():
     TP_GROUP = torch.distributed.new_group(ranks=list(range(WORLD_SIZE)))
     torch.distributed.barrier(TP_GROUP)
 
-    pyrocshmem.init_rocshmem_by_uniqueid(TP_GROUP)
+    rocshmem4py.init_rocshmem_by_uniqueid(TP_GROUP)
 
-    comm_bufs = pyrocshmem.rocshmem_create_tensor_list_intra_node([WORLD_SIZE], torch.int32)
+    comm_bufs = create_tensor_list_intra_node([WORLD_SIZE], torch.int32)
     comm_bufs[RANK].fill_(0)
     comm_buf_ptr = torch.tensor([t.data_ptr() for t in comm_bufs], device=torch.cuda.current_device(),
                                 requires_grad=False)
@@ -685,7 +694,10 @@ def main():
             print(row)
             print(f"{'='*len(header)}")
 
-    pyrocshmem.rocshmem_finalize()
+    torch.cuda.synchronize()
+    torch.distributed.barrier(TP_GROUP)
+    free_tensor(comm_bufs[RANK])
+    rocshmem4py.rocshmem_finalize()
     torch.distributed.destroy_process_group()
 
 

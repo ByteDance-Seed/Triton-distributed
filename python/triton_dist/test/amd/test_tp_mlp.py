@@ -259,4 +259,5 @@ if __name__ == "__main__":
         torch.cuda.synchronize()
         torch.distributed.barrier(TP_GROUP)
 
+    mlp.finalize()
     finalize_distributed()
