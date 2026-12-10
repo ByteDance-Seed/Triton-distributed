@@ -77,6 +77,8 @@ jobs:
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_ag_gemm_intra_node.py 8192 11008 4096 --check --iters 2 --warmup 1
           # gemm ar
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_ar_intra_node.py 8192 8192 29568 --iters 2 --warmup 1
+          # Back-to-back calls across shapes and autotune configs exercise the signal reset + barrier.
+          bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_ar_intra_node.py 4096 4096 4096 --stress --stress_rounds 10 --iters 2 --warmup 1
           # gemm rs
           # Small shape exercises rank-swizzle autotune pruning.
           bash ./scripts/launch_amd.sh ./python/triton_dist/test/amd/test_gemm_rs_intra_node.py 512 512 512 --check --iters 1 --verify-iters 3
