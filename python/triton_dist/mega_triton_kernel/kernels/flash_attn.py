@@ -62,6 +62,11 @@ def _attn_fwd_inner(acc, l_i, m_i, q,  #
             m_ij = tl.maximum(m_i, tl.max(qk, 1))
             qk -= m_ij[:, None]
         else:
+            if STAGE == 3:
+                # The non-causal loop also visits the last, partially OOB block.
+                # Descriptor loads zero-fill the tail; mask those K columns so
+                # they do not contribute logit 0 to the softmax denominator.
+                qk = tl.where(start_n + offs_n[None, :] < N_CTX, qk, -float("inf"))
             m_ij = tl.maximum(m_i, tl.max(qk, 1) * qk_scale)
             qk = qk * qk_scale - m_ij[:, None]
         p = tl.math.exp2(qk)
