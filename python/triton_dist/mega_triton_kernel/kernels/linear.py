@@ -35,26 +35,24 @@ def tile_wise_matmul_compute(tile_id, a_ptr, b_ptr, c_ptr, M, N, K, BLOCK_SIZE_M
     num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
     k_tiles = tl.cdiv(K, BLOCK_SIZE_K)
 
-    offs_k_for_mask = tl.arange(0, BLOCK_SIZE_K)
-
     pid_m = tile_id // num_pid_n
     pid_n = tile_id % num_pid_n
     start_m = pid_m * BLOCK_SIZE_M
     start_n = pid_n * BLOCK_SIZE_N
     offs_am = start_m + tl.arange(0, BLOCK_SIZE_M)
     offs_bn = start_n + tl.arange(0, BLOCK_SIZE_N)
-    offs_am = tl.where(offs_am < M, offs_am, 0)
-    offs_bn = tl.where(offs_bn < N, offs_bn, 0)
-    offs_am = tl.max_contiguous(tl.multiple_of(offs_am, BLOCK_SIZE_M), BLOCK_SIZE_M)
-    offs_bn = tl.max_contiguous(tl.multiple_of(offs_bn, BLOCK_SIZE_N), BLOCK_SIZE_N)
     accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     for ki in tl.range(0, k_tiles, num_stages=NUM_STAGES):
         offs_k = ki * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
         a_ptrs = a_ptr + (offs_am[:, None] * K + offs_k[None, :])
         b_ptrs = b_ptr + (offs_bn[:, None] * K + offs_k[None, :])
 
-        a = tl.load(a_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0)
-        b = tl.load(b_ptrs, mask=offs_k_for_mask[None, :] < K - ki * BLOCK_SIZE_K, other=0.0)
+        # Tail tiles must not read row 0 / column 0 outside the tile's declared
+        # InputDependencyDesc; mask M and N as well as K instead of clamping.
+        a_mask = (offs_am[:, None] < M) & (offs_k[None, :] < K)
+        b_mask = (offs_bn[:, None] < N) & (offs_k[None, :] < K)
+        a = tl.load(a_ptrs, mask=a_mask, other=0.0)
+        b = tl.load(b_ptrs, mask=b_mask, other=0.0)
         accumulator = tl.dot(a, b.T, accumulator)
 
     offs_cm = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M)
