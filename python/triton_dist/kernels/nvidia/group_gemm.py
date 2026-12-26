@@ -175,10 +175,10 @@ def dot_k_const(
         if need_mask:
             a = tl.load(
                 a_ptrs, mask=((tl.arange(0, BLOCK_SIZE_M) < M)[:, None] &
-                              (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[None, :]))
+                              (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[None, :]), other=0.0)
         else:
-            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[None, :])
-        b = tl.load(b_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[:, None])
+            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K)[:, None], other=0.0)
 
         accumulator = tl.dot(a, b, accumulator)
         a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -216,10 +216,10 @@ def dot_2parts_k_const(
         if need_mask:
             a = tl.load(
                 a_ptrs, mask=(tl.arange(0, BLOCK_SIZE_M) < M)[:, None] &
-                (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[None, :])
+                (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[None, :], other=0.0)
         else:
-            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[None, :])
-        b = tl.load(b1_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[:, None])
+            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[None, :], other=0.0)
+        b = tl.load(b1_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K1)[:, None], other=0.0)
 
         accumulator = tl.dot(a, b, accumulator)
         a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -229,10 +229,10 @@ def dot_2parts_k_const(
         if need_mask:
             a = tl.load(
                 a_ptrs, mask=(tl.arange(0, BLOCK_SIZE_M) < M)[:, None] &
-                (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[None, :])
+                (k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[None, :], other=0.0)
         else:
-            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[None, :])
-        b = tl.load(b2_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[:, None])
+            a = tl.load(a_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[None, :], other=0.0)
+        b = tl.load(b2_ptrs, mask=(k * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K) < K2)[:, None], other=0.0)
 
         accumulator = tl.dot(a, b, accumulator)
         a_ptrs += BLOCK_SIZE_K * stride_ak
@@ -487,8 +487,8 @@ def transposed_dot(
 ):
     accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_K), dtype=tl.float32)
     for m in range(0, split_size, BLOCK_SIZE_M):
-        a = tl.load(a_ptrs, mask=(m + tl.arange(0, BLOCK_SIZE_M) < split_size)[None, :])
-        b = tl.load(b_ptrs, mask=(m + tl.arange(0, BLOCK_SIZE_M) < split_size)[:, None])
+        a = tl.load(a_ptrs, mask=(m + tl.arange(0, BLOCK_SIZE_M) < split_size)[None, :], other=0.0)
+        b = tl.load(b_ptrs, mask=(m + tl.arange(0, BLOCK_SIZE_M) < split_size)[:, None], other=0.0)
 
         accumulator = tl.dot(a, b, accumulator)
         a_ptrs += BLOCK_SIZE_M * stride_am
